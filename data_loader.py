@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-import time
 from zipfile import BadZipFile, ZipFile
 
 import pandas as pd
@@ -59,8 +57,6 @@ class ProjectData:
     source_names: dict[str, str] = field(default_factory=dict)
     source_origins: dict[str, str] = field(default_factory=dict)
     issues: list[dict[str, object]] = field(default_factory=list)
-    loaded_at: datetime | None = None
-    load_seconds: float = 0.0
 
 
 def classify_filename(filename: str) -> str | None:
@@ -170,9 +166,7 @@ def _read_mm_workbook(candidate: SourceCandidate) -> tuple[pd.DataFrame, dict[st
 
 def load_project_data(selected: dict[str, SourceCandidate | None]) -> ProjectData:
     """Read selected inputs, validate them and return a detached snapshot."""
-    started = time.perf_counter()
     data = ProjectData()
-    data.loaded_at = datetime.now().astimezone()
     for role, candidate in selected.items():
         if candidate is not None:
             data.source_names[role] = candidate.filename
@@ -221,5 +215,4 @@ def load_project_data(selected: dict[str, SourceCandidate | None]) -> ProjectDat
         data.issues.extend(validate_sa_compatibility(data.sa, data.mm_blocks))
 
     data.issues.extend(validate_cross_sources(data.lg, data.ll, data.mm_blocks, data.input_meta))
-    data.load_seconds = time.perf_counter() - started
     return data

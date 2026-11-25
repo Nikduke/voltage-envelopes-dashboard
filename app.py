@@ -418,17 +418,34 @@ def _issue_summary(frame: pd.DataFrame) -> None:
     if not blocking.empty:
         st.error(f"{len(blocking)} blocking issue(s). Affected source curves are not plotted.")
         with st.expander("Blocking issues", expanded=True):
-            st.dataframe(blocking, hide_index=True, width="stretch")
+            st.dataframe(
+                blocking,
+                hide_index=True,
+                width="stretch",
+                alt="Blocking validation issues that prevent affected source curves from being plotted.",
+            )
     else:
         st.success("No blocking result-file structure errors.")
     if not warnings.empty:
         with st.expander(f"Warnings and non-blocking errors ({len(warnings)})"):
-            st.dataframe(warnings, hide_index=True, width="stretch")
+            st.dataframe(
+                warnings,
+                hide_index=True,
+                width="stretch",
+                alt="Warnings and non-blocking errors found in uploaded project sources.",
+            )
     if not notes.empty:
         with st.expander(f"Coverage and interpretation notes ({len(notes)})"):
-            st.dataframe(notes, hide_index=True, width="stretch")
+            st.dataframe(
+                notes,
+                hide_index=True,
+                width="stretch",
+                alt="Coverage and interpretation notes for the uploaded project data.",
+            )
+
+
 def _source_panel() -> tuple[ProjectData, str]:
-    st.sidebar.image(str(APP_LOGO_PATH), width=210)
+    st.sidebar.image(str(APP_LOGO_PATH), width=210, alt="M.P.E. - Moeller & Poeller Engineering")
     st.sidebar.header("Project files")
     uploaded = st.sidebar.file_uploader(
         "Project files",
@@ -964,7 +981,12 @@ def _render_data_references(project: ProjectData, signature: str) -> None:
     st.subheader("Data & references")
     st.caption("Source files, project conventions, SA references and validation are collected here.")
     source_rows, derived_rows, sa_point_counts, issues = cached_reference_display_data(project, signature)
-    st.dataframe(source_rows, hide_index=True, width="stretch")
+    st.dataframe(
+        source_rows,
+        hide_index=True,
+        width="stretch",
+        alt="Uploaded project files, their roles, origins, and availability.",
+    )
     st.caption("IC references use the MM_blocks sheet. WLs.xlsx is not used.")
     if project.mm_blocks is None:
         st.warning("No workbook with an MM_blocks sheet is loaded.")
@@ -972,9 +994,19 @@ def _render_data_references(project: ProjectData, signature: str) -> None:
         st.markdown("#### IC convention from MM_blocks")
         st.caption("For LG and LL independently: index < 0.020 s uses SIWL (kV peak); index ≥ 0.020 s uses SDPF assumed kV RMS × √2. Safety-margin reference = withstand peak / 1.15. This is a project plotting convention, not a universal standard or compliance result.")
         with st.expander(f"MM_blocks catalogue ({len(project.mm_blocks)} configured MM points)", expanded=False):
-            st.dataframe(project.mm_blocks, hide_index=True, width="stretch")
+            st.dataframe(
+                project.mm_blocks,
+                hide_index=True,
+                width="stretch",
+                alt="Configured measurement points and electrical parameters from MM_blocks.",
+            )
         with st.expander("Derived LG and LL IC reference values", expanded=False):
-            st.dataframe(derived_rows, hide_index=True, width="stretch")
+            st.dataframe(
+                derived_rows,
+                hide_index=True,
+                width="stretch",
+                alt="Derived LG and LL IC reference values for each configured MM point.",
+            )
 
     st.markdown("#### Surge-arrester references")
     if project.sa is None:
@@ -986,12 +1018,28 @@ def _render_data_references(project: ProjectData, signature: str) -> None:
             st.warning("The selected SA workbook needs a valid SA_Curves sheet and exact MM_Assignment mapping. Check validation below.")
         if not project.sa.assignments.empty:
             with st.expander("MM assignments", expanded=False):
-                st.dataframe(project.sa.assignments, hide_index=True, width="stretch")
+                st.dataframe(
+                    project.sa.assignments,
+                    hide_index=True,
+                    width="stretch",
+                    alt="Exact SA_ID-to-MM_ID assignments supplied in the SA workbook.",
+                )
         if project.sa.kind == "new":
-            st.dataframe(sa_point_counts, hide_index=True, width="stretch")
+            st.dataframe(
+                sa_point_counts,
+                hide_index=True,
+                width="stretch",
+                alt="Number of supplied source points for each SA curve.",
+            )
         elif not project.sa.curves.empty:
             with st.expander("Parsed SA source values", expanded=False):
-                st.dataframe(project.sa.curves, hide_index=True, width="stretch", height=360)
+                st.dataframe(
+                    project.sa.curves,
+                    hide_index=True,
+                    width="stretch",
+                    height=360,
+                    alt="Parsed SA voltage values by curve and supplied duration; missing points remain blank.",
+                )
     with st.expander("SA workbook template", expanded=False):
         st.download_button("Download SA template", create_blank_template, "SA_template.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="sa_template_download")
     st.markdown("#### Validation")

@@ -18,7 +18,7 @@ Whole-script timings use Streamlit `AppTest`; they include Streamlit widget and 
 | Warm Summary rerun | Median 0.500 s; range 0.482–0.513 s, 6 runs | Same session and cached source data. |
 | Warm All envelopes rerun, before selection reuse | Median 0.963 s; range 0.910–1.047 s, 6 runs | Same real ZIP and 66 kV selection. |
 | ZIP source-discovery cache | 0.030 s miss; warm median 0.0051 s, 3 hits | Standalone decorated-cache call. Individual-file discovery took 0.0037 s. |
-| Project parse and validation cache | 0.323 s miss; warm median 0.013 s, 3 hits | `ProjectData.load_seconds` was 0.284 s; cache-hit time includes retrieval and copy. |
+| Project parse and validation cache | 0.323 s miss; warm median 0.013 s, 3 hits | Direct project parsing was previously measured at 0.284 s; that unused timing field has since been removed. Cache-hit time includes retrieval and copy. |
 | Summary selection, comparison, figures and JSON | Median 0.252 s; range 0.199–0.405 s, 3 runs; 107,011 bytes | Six cases and eight 66 kV MMs; two figures. |
 | All envelopes selection, comparison, figures and JSON | Median 0.597 s; range 0.578–0.630 s, 3 runs; 3,419,354 bytes | Six cases and eight 66 kV MMs. This stage includes the sidebar axis-selection pass and the view’s second selection pass. |
 | Results workbook, before single-writer change | Median 14.220 s; range 13.481–14.232 s, 3 runs; 2,317,035 bytes | App-equivalent 66 kV export: 48,000 selected rows, 96 reference rows, no exceedance rows, all SA metadata and 1,000 SA points. |

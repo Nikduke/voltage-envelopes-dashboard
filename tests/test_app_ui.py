@@ -690,3 +690,23 @@ def test_05_sa_workbook_is_accepted_and_plotted_through_exact_mm_assignment():
     assert ((assignments["MM_ID"] == "MM_66_WTG01") & (assignments["SA_ID"] == "66 WTT SA")).any()
     assert not any("legacy" in label.casefold() for label in expander_labels)
     assert any(item.label == "Download SA template" for item in at.get("download_button"))
+
+    assert all(image.alt.strip() for item in at.get("image") for image in item.proto.imgs)
+    assert all(table.proto.alt.strip() for table in at.get("dataframe"))
+
+
+def test_validation_tables_have_accessible_descriptions():
+    files = _project_files()
+    for filename in ("LGp.csv", "LLp.csv"):
+        frame = pd.read_csv(BytesIO(files[filename]))
+        conflicting_row = frame.iloc[[0]].copy()
+        conflicting_row["Max_all"] += 1
+        files[filename] = pd.concat([frame, conflicting_row], ignore_index=True).to_csv(index=False).encode("utf-8")
+
+    at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run()
+
+    table_alts = [table.proto.alt for table in at.get("dataframe")]
+    assert any("Blocking validation issues" in alt for alt in table_alts)
+    assert all(alt.strip() for alt in table_alts)

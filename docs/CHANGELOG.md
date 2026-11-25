@@ -1,5 +1,15 @@
 # Changelog and deferred work
 
+## 2026-11-25 — final audit cleanups
+
+- Removed `ProjectData.loaded_at` and `ProjectData.load_seconds`; no app or test consumer used these values. Performance timings remain external audit measurements.
+- Added accessible descriptions to the M.P.E. logo and project data/validation tables, with AppTest coverage for the rendered image and blocking/reference tables.
+
+## 2026-11-07 — clarify paired limit selection and SA styling
+
+- Documented that paired mode keeps the voltage-filtered SA multi-select available, defaults to curves mapped to selected MM points, and allows other same-voltage SA curves to be added.
+- Recorded the deterministic SA color/dash assignment order and the palette's 36-style repeat boundary.
+
 ## 2026-11-06 — add paired IC/SA display and distinguish SA curves
 
 - Added a third sidebar mode, **SA on LGp + IC on LLp**. It clears the two independent toggles, keeps the voltage-filtered SA selector available, and routes overlays to the requested plots on Summary and All envelopes. Clicking either standalone toggle exits paired mode; if the selected voltage has no compatible SA curve, paired mode clears and IC limits return on.

@@ -29,7 +29,7 @@ The 05 test project contains 133,000 rows in each LG/LL CSV, eight cases, 67 res
 | Warm All envelopes at 66 kV | Median 1.602 s; range 1.498–1.694 s, 5 reruns | Same session; 361 LG and 360 LL traces. |
 | Violation-row selection rerun | Median 1.737 s; range 1.667–1.773 s, 5 reruns | Selection rebuilds the active detailed figures to apply the selected-curve highlight. |
 | Data & references render | Median 0.378 s; range 0.334–0.473 s, 5 reruns | ZIP-upload AppTest session; charts are not rendered on this tab. |
-| Direct project load and validation | 0.518 s, 1 load | `ProjectData.load_seconds`; parsed 266,000 CSV rows plus workbooks. |
+| Direct project load and validation | 0.518 s, 1 load | Captured by the then-present `ProjectData.load_seconds` field before its removal in the 25 November cleanup; parsed 266,000 CSV rows plus workbooks. |
 | Case/MM option generation | Median 0.219 s; range 0.211–0.298 s, 9 calls | `available_cases()` and `available_mms()` together on the two full result frames. |
 | Two-measurement curve filtering | Median 0.054 s; range 0.045–0.061 s, 9 calls | 80,000 selected rows per measurement. |
 | Two-measurement IC comparisons | Median 0.213 s; range 0.176–0.225 s, 5 calls | Includes the combined all/SFO/TOV comparison outputs used by the All view. |
@@ -96,19 +96,19 @@ This app consumes already-produced representative-envelope CSVs. It has no `Buil
 
 **Validation:** The cache regression test verifies one computation for repeated same-signature calls and updated Case/MM and IC output for a changed signature. The full suite passes 66 tests, including selector, voltage filtering, chip-default and source-signature replacement checks. Matched AppTest timing is recorded above.
 
-### Low — Unused `ProjectData` load telemetry remains in production state
+### Low — Unused `ProjectData` load telemetry — completed 25 November 2026
 
 **Location:** `data_loader.py:62–63`, `data_loader.py:175`, and `data_loader.py:224`.
 
-**Evidence:** `loaded_at` and `load_seconds` are assigned during load but have no production or test consumers. The time measurement is used only in historical performance notes, not in the UI or any control flow.
+**Evidence:** `loaded_at` and `load_seconds` were assigned during load but had no production or test consumers. The timing was needed for the original benchmark only, not the UI or control flow.
 
-**Proposed change:** Remove these fields and their `datetime`/`time` bookkeeping if no new diagnostics use is intended.
+**Update completed:** Removed both fields and their `datetime`/`time` bookkeeping from `data_loader.py`. Benchmark timing stays in the audit harness and is not stored on the project snapshot.
 
-**Expected benefit:** Less unused state and simpler loading code; no meaningful speed improvement is expected.
+**Result:** Less unused state and simpler loading code; no meaningful speed improvement is expected. No data, validation, cache, or UI behavior changed.
 
-**Risk:** A future diagnostic may have intended to consume the timing. Confirm no external caller relies on the dataclass fields before removal.
+**Risk:** External code could have depended on the internal dataclass fields; repository-wide search found no such caller.
 
-**Validation:** Search for callers, run the loader/validation tests and the full test suite, and keep performance measurement in the benchmark harness rather than the project data object.
+**Validation:** Repository-wide search and the full 70-test suite pass; performance measurement remains external to `ProjectData`.
 
 ### Low — `pytest` is included in the runtime dependency file
 
@@ -167,3 +167,11 @@ Each code change should be isolated and measured against the same 05 inputs befo
 - Do not reduce traces, omit hover fields, downsample points, or combine curves to improve timing; those changes alter trace identity or inspection behavior.
 - Do not add parallel workers, another broad cache, or a new dependency without a measured net improvement and a clear invalidation/memory case.
 - The OpenPyXL Data Validation warning is expected on this read-only input and does not indicate that the source workbook was changed.
+
+## Final review — 25 November 2026
+
+- Rechecked the current 05-data behavior, performance boundaries, production module imports/functions, requirement-to-test coverage, and accessible descriptions on image/table elements. The full suite passes 70 tests; five known OpenPyXL warnings remain while reading source workbook Data Validation extensions.
+- No duplicate top-level function definitions or identical production function bodies were found. The only AST unused-import flags were `from __future__ import annotations`, which is intentionally present across modules. The loader timing state above was the one confirmed production cleanup.
+- No additional speed change is justified by the present measurements. All envelopes costs about 1.6 s per warm AppTest rerun and builds 6.25 MiB of figure JSON; a chart cache might reduce Python construction but would retain per-state figures and still resend the payload. Measure cache memory and browser latency before adding it.
+- Results workbook export remains slow at about 23 s on the measured 66 kV selection, but it runs only when requested. Benchmarking another XLSX writer is the only clear path to improve it; keep the current writer until workbook equivalence and a repeatable gain are demonstrated.
+- Automated tests cover current app logic and the 05 project. AppTest does not execute the custom component JavaScript or measure browser paint/network latency; those remain the boundary of this audit.
