@@ -1,10 +1,12 @@
 from io import BytesIO
+import gzip
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+import pandas as pd
 
 from analysis import available_mms, nominal_voltages
 from data_loader import SourceCandidate, classify_filename, discover_sources, load_project_data, source_signature
@@ -26,6 +28,7 @@ def test_zip_discovery_keeps_multiple_candidates_and_skips_export_directories():
             "Project/LLp.csv": b"case,data",
             "Project/Input_Data_PSCAD_Python_v11.xlsx": b"workbook",
             "Project/SA.xlsx": b"sa",
+            "Project/RunEnvelopePeaks.csv.gz": b"gzip",
             "exports/LGp_export.csv": b"export",
         }
     )
@@ -34,6 +37,7 @@ def test_zip_discovery_keeps_multiple_candidates_and_skips_export_directories():
     assert [candidate.filename for candidate in candidates["ll"]] == ["LLp.csv"]
     assert candidates["mm"][0].filename == "Input_Data_PSCAD_Python_v11.xlsx"
     assert candidates["sa"][0].filename == "SA.xlsx"
+    assert candidates["run_peaks"][0].filename == "RunEnvelopePeaks.csv.gz"
 
 
 def test_discovery_accepts_individual_uploaded_csv_and_excel_files():
@@ -42,6 +46,7 @@ def test_discovery_accepts_individual_uploaded_csv_and_excel_files():
         ("LLp.csv", b"Time (s),Max_all\n0,11\n"),
         ("Input_Data_PSCAD_Python_v11.xlsx", b"workbook"),
         ("SA.xlsx", b"SA workbook"),
+        ("RunEnvelopePeaks.csv.gz", b"gzip"),
     ]
 
     candidates = discover_sources(files)
@@ -51,11 +56,48 @@ def test_discovery_accepts_individual_uploaded_csv_and_excel_files():
     assert candidates["ll"][0].filename == "LLp.csv"
     assert candidates["mm"][0].filename == "Input_Data_PSCAD_Python_v11.xlsx"
     assert candidates["sa"][0].filename == "SA.xlsx"
+    assert candidates["run_peaks"][0].filename == "RunEnvelopePeaks.csv.gz"
+    assert set(candidates) == {"lg", "ll", "mm", "sa", "run_peaks"}
+    assert classify_filename("RunEnvelopePeaks.csv.gz") == "run_peaks"
+    assert classify_filename("RunEnvelopes.csv.gz") is None
 
 
 def test_mm_workbook_filename_accepts_both_011_and_v11_versions():
     assert classify_filename("Input_Data_PSCAD_Python_0.11.xlsx") == "mm"
     assert classify_filename("Input_Data_PSCAD_Python_v11.xlsx") == "mm"
+
+
+def test_run_peak_gzip_is_loaded_and_conflicting_fault_labels_are_unclassified():
+    rows = pd.DataFrame(
+        [
+            {"Case": "C1_F01", "Run": 1, "Fault_type": "AG", "MM_ID": "MM_66_A", "LG_SFO_kV_peak": 120, "LG_TOV_kV_peak": 130, "LL_SFO_kV_peak": 110, "LL_TOV_kV_peak": 125},
+            {"Case": "C1_F01", "Run": 1, "Fault_type": "AB", "MM_ID": "MM_66_B", "LG_SFO_kV_peak": 100, "LG_TOV_kV_peak": 115, "LL_SFO_kV_peak": 90, "LL_TOV_kV_peak": 105},
+        ]
+    )
+    content = gzip.compress(rows.to_csv(index=False).encode("utf-8"))
+    loaded = load_project_data(
+        {"run_peaks": SourceCandidate("run_peaks", "RunEnvelopePeaks.csv.gz", "Uploaded", data=content)}
+    )
+
+    assert loaded.run_peaks is not None
+    assert loaded.run_peaks["Run"].astype(int).tolist() == [1, 1]
+    assert loaded.run_peaks["Fault_type"].isna().all()
+    assert any(issue["Code"] == "inconsistent_fault_mapping" for issue in loaded.issues)
+    assert not any(issue["Blocking"] for issue in loaded.issues if issue["Area"] == "Run envelope peaks")
+
+
+def test_run_peak_duplicate_case_run_mm_key_blocks_run_resolved_source():
+    first = "C1,1,AG,MM_A,1,2,3,4"
+    conflicting = "C1,1,AG,MM_A,1,2,3,5"
+    source = gzip.compress(
+        ("Case,Run,Fault_type,MM_ID,LG_SFO_kV_peak,LG_TOV_kV_peak,LL_SFO_kV_peak,LL_TOV_kV_peak\n" + first + "\n" + conflicting + "\n").encode("utf-8")
+    )
+    loaded = load_project_data(
+        {"run_peaks": SourceCandidate("run_peaks", "RunEnvelopePeaks.csv.gz", "Uploaded", data=source)}
+    )
+
+    assert loaded.run_peaks is None
+    assert any(issue["Code"] == "duplicate_run_mm" and issue["Blocking"] for issue in loaded.issues)
 
 
 def test_discovery_rejects_zip_mixed_with_individual_uploads():
@@ -77,6 +119,21 @@ def test_zip_discovery_requires_production_sa_filename_and_ignores_legacy_wl():
     assert classify_filename("SAs(1).xlsx") is None
     assert classify_filename("SAs.xlsx") is None
     assert classify_filename("WLs.xlsx") is None
+
+
+def test_zip_discovery_recognises_only_the_supported_run_peak_filename():
+    archive = _zip(
+        {
+            "Project/LGp.csv": b"Time (s),Max_all\n0,10\n",
+            "Project/LLp.csv": b"Time (s),Max_all\n0,11\n",
+            "Project/RunEnvelopePeaks.csv.gz": b"gzip",
+        }
+    )
+    candidates = discover_sources([("project.zip", archive)])
+    assert [candidate.filename for candidate in candidates["lg"]] == ["LGp.csv"]
+    assert [candidate.filename for candidate in candidates["ll"]] == ["LLp.csv"]
+    assert [candidate.filename for candidate in candidates["run_peaks"]] == ["RunEnvelopePeaks.csv.gz"]
+    assert set(candidates) == {"lg", "ll", "mm", "sa", "run_peaks"}
 
 
 def test_invalid_zip_reports_a_clear_input_error():

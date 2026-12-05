@@ -26,6 +26,32 @@ The project plotting convention in [limits.py](../limits.py) is:
 
 The 20 ms step and RMS basis are documented project assumptions, not universal IEC declarations. `WLs.xlsx` is not discovered, required, loaded as fallback or used to overwrite `MM_blocks`.
 
+
+## IC screening heatmaps
+
+IC Heatmaps have two source modes. Summary and All envelopes always continue to use `LGp.csv` and `LLp.csv`.
+
+### Merged representative-envelope mode
+
+When `RunEnvelopePeaks.csv.gz` is absent, the heatmap selects the uploaded `LGp.csv` or `LLp.csv` and screens each eligible `(Case, MM_name_all)` representative curve once. Each curve has ranked samples in `Time (s)`; its `Run` and `Fault_type` fields identify the source of individual ranked points and do not identify complete per-run curves. SIWL uses indices below the 0.020 s changeover; SDPF uses indices at or above it, including the boundary. This is a ranked-index comparison, not elapsed simulation time.
+
+A representative envelope is eligible when its MM has a valid matching limit and the selected segment has a finite sample. It exceeds a threshold once if any sample is strictly above it (`voltage > threshold + 1e-9`). Cell percentages use eligible Case × MM envelopes in that cell. The UI keeps MM-by-Case cells color-only because each has one observation; pooled Case-token views show percentages. The merged source cannot support Run or Fault type as Y axes.
+
+### Run-resolved peak mode
+
+The optional exact filename `RunEnvelopePeaks.csv.gz` is a gzipped CSV with one row per `(Case, Run, MM_ID)` and these columns:
+
+`Case, Run, Fault_type, MM_ID, LG_SFO_kV_peak, LG_TOV_kV_peak, LL_SFO_kV_peak, LL_TOV_kV_peak`.
+
+It supplies two fixed ranked points per measurement: SFO at index 0.004 s and TOV at 0.020 s. SIWL screening uses SFO; SDPF screening uses TOV, including the 0.020 s boundary. The app does not reinterpret these index values as elapsed exposure time or offer a changeover control in this mode. A valid run-peaks file replaces the merged source for IC Heatmaps only. A supplied but invalid file blocks heatmap screening rather than silently falling back to merged curves.
+
+Y choices are `MM element`, `Run`, and `Fault type` when the file has usable fault labels; `None` pools all selected records. For each cell, the numerator is the number of eligible run/MM records that exceed the selected threshold, and the denominator is the number of eligible run/MM records in that cell. Thus MM rows calculate across available runs, Run rows calculate across eligible MM elements in the run, and Fault type rows calculate across eligible MM/run records carrying that fault label. Missing metric values and invalid limits are excluded, not counted as safe. A selected Case × MM pair absent from the run-peaks source is listed as a missing pair, not as a run/MM observation; the app does not infer how many unrepresented runs should exist. These are percentages of supplied eligible records, not estimates of an unobserved run population or simulation probability.
+
+Fault labels are supplied per `(Case, Run)` by the standalone exporter from PSCAD `Statistic*.out` files. It uses the Results Analysis voltage-envelope labels: `1` → `AG`, `4` → `ABG`, `7` → `ABCG`, `8` → `AB`, `11` → `ABC`, and `0` → `None`. A cache contains envelope arrays but not the Statistics mapping; when labels are absent, Fault type is not offered as an axis. The app does not infer a full fault map from the point-level labels in the merged representative CSVs.
+
+Both modes use the matching MM-specific LG or LL IC limit; SDPF is converted from RMS to peak with `sqrt(2)`, and Safety margin is the selected withstand peak divided by 1.15. Missing, non-finite, non-positive or duplicate MM mappings are not eligible. Grey means no eligible observations; red means at least one actual-withstand exceedance; amber means safety-only exceedance; green means no exceedance. Red takes precedence. Amber and red intensity represent the corresponding incidence on fixed 0–100% scales. The hover reports the selected X/Y values and status. These comparisons are not an insulation-compliance conclusion and do not establish sustained overvoltage or SA performance. SA `Duration_s` values are not compared with ranked indices.
+
+The existing results workbook retains the active source observations, settings, counts, percentages, thresholds and exclusions. The report-chart ZIP contains only visible panels and paginates oversized matrices. Screening is cached by source-content signature and assessment settings; axis/group/split changes reuse screening results.
 ## Surge-arrester workbook discovery
 
 Only `SA.xlsx` and `SA_*.xlsx` are SA candidates, matched case-insensitively. Excel lock files are skipped. `SAs.xlsx` and `SA analysis CIGRE method.xlsx` are not dashboard candidates. When more than one matching file exists, the source selector requires an explicit choice. If none exists, envelope and IC views continue without SA references.

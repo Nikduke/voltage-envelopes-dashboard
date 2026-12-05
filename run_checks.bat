@@ -7,4 +7,5 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 "%~dp0.venv\Scripts\python.exe" -m pytest -q
-endlocal
+set "test_exit_code=%ERRORLEVEL%"
+endlocal & exit /b %test_exit_code%

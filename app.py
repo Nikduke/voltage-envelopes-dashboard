@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -21,11 +22,19 @@ from analysis import (
     select_curves,
     summary_envelope,
 )
-from chart_exports import export_report_charts_zip
+from chart_exports import export_ic_heatmap_charts_zip, export_report_charts_zip
 from data_loader import ProjectData, SourceCandidate, discover_sources, load_project_data, source_signature
 from exports import export_xlsx_bytes
+from ic_heatmaps import (
+    add_missing_envelope_exclusions,
+    aggregate_ic_heatmaps,
+    case_name_dimensions,
+    natural_sort_key,
+    screen_ic_envelopes,
+    screen_run_peak_data,
+)
 from limits import CHANGEOVER_S, SAFETY_FACTOR, ic_values
-from plots import build_envelope_figure
+from plots import build_envelope_figure, build_ic_heatmap_figure
 from sa_data import create_blank_template
 from selection_state import selection_after_click
 from validation import validation_frame
@@ -207,6 +216,56 @@ def cached_selection_catalogs(
 
 
 @st.cache_data(max_entries=3, show_spinner=False)
+def cached_ic_screening(
+    _envelopes: pd.DataFrame,
+    _mm_blocks: pd.DataFrame,
+    signature: str,
+    measurement: str,
+    withstand: str,
+    changeover_ms: float,
+    safety_factor: float,
+):
+    """Screen ranked Case × MM representative envelopes once per source key."""
+    selected = _envelopes.loc[
+        :, ["Case", "MM_name_all", "Run", "Fault_type", "Time (s)", "Max_all"]
+    ].copy()
+    normalized = selected.rename(
+        columns={
+            "MM_name_all": "MM_ID",
+            "Time (s)": "Time_s",
+            "Max_all": "Voltage_kV_peak",
+        }
+    )
+    return screen_ic_envelopes(
+        normalized,
+        _mm_blocks,
+        measurement,
+        withstand,
+        changeover_ms,
+        safety_factor,
+    )
+
+
+@st.cache_data(max_entries=3, show_spinner=False)
+def cached_run_peak_screening(
+    _run_peaks: pd.DataFrame,
+    _mm_blocks: pd.DataFrame,
+    signature: str,
+    measurement: str,
+    withstand: str,
+    safety_factor: float,
+):
+    """Screen fixed per-run SFO/TOV peaks once per uploaded source set."""
+    return screen_run_peak_data(
+        _run_peaks,
+        _mm_blocks,
+        measurement,
+        withstand,
+        safety_factor,
+    )
+
+
+@st.cache_data(max_entries=3, show_spinner=False)
 def cached_reference_display_data(
     _project: ProjectData,
     signature: str,
@@ -219,9 +278,15 @@ def cached_reference_display_data(
                 "Input": label,
                 "File": project.source_names.get(role, "Not selected"),
                 "Origin": project.source_origins.get(role, "—"),
-                "Status": "Loaded" if project.source_names.get(role) else ("Optional" if role == "sa" else "Required"),
+                "Status": "Loaded" if project.source_names.get(role) else ("Optional" if role in {"sa", "run_peaks"} else "Required"),
             }
-            for role, label in (("lg", "LG results"), ("ll", "LL results"), ("mm", "MM_blocks workbook"), ("sa", "SA reference"))
+            for role, label in (
+                ("lg", "LG results"),
+                ("ll", "LL results"),
+                ("mm", "MM_blocks workbook"),
+                ("sa", "SA reference"),
+                ("run_peaks", "Run-resolved envelope peaks"),
+            )
         ]
     )
     derived_rows: list[dict[str, object]] = []
@@ -271,6 +336,7 @@ def _selection_pills(
     default: list[str] | None = None,
     container=st.sidebar,
     controls_below: bool = False,
+    controls_inline: bool = False,
 ) -> list[str]:
     options = list(dict.fromkeys(map(str, options)))
     options_key = f"{key}_options"
@@ -286,8 +352,12 @@ def _selection_pills(
     st.session_state[key] = selected
     st.session_state[options_key] = options
     component_key = f"{key}_chips"
+    chip_container = container
 
-    if controls_below:
+    if controls_inline:
+        container.markdown(f"**{label} ({len(selected)}/{len(options)})**")
+        all_col, clear_col, chip_container = container.columns([0.7, 0.7, 8], gap="small", vertical_alignment="center")
+    elif controls_below:
         container.markdown(f"**{label} ({len(selected)}/{len(options)})**")
         all_col, clear_col = container.columns(2, vertical_alignment="center")
     else:
@@ -312,7 +382,7 @@ def _selection_pills(
     if not options:
         container.caption(f"No {label.casefold()} available.")
         return []
-    with container:
+    with nullcontext() if chip_container is st else chip_container:
         _SELECTION_CHIP_GROUP(
             key=component_key,
             data={"label": label, "options": options, "selected": selected},
@@ -335,7 +405,12 @@ def _valid_segmented_control(
         return None
     if key in st.session_state and st.session_state[key] not in options:
         st.session_state[key] = options[0]
-    arguments = {"key": key, "format_func": format_func, "width": "stretch"}
+    arguments = {
+        "key": key,
+        "format_func": format_func,
+        "width": "stretch",
+        "persist_state": "session",
+    }
     if key not in st.session_state:
         arguments["default"] = options[0]
     return container.segmented_control(label, options, **arguments)
@@ -354,6 +429,7 @@ def _valid_single_pill(label: str, options: list, key: str, format_func=None, co
         "label_visibility": "visible",
         "width": "content",
         "wrap": True,
+        "persist_state": "session",
     }
     if key not in st.session_state:
         arguments["default"] = options[0]
@@ -449,18 +525,24 @@ def _source_panel() -> tuple[ProjectData, str]:
     st.sidebar.header("Project files")
     uploaded = st.sidebar.file_uploader(
         "Project files",
-        type=["zip", "csv", "xlsx", "xlsm"],
+        type=["zip", "csv", "gz", "xlsx", "xlsm"],
         accept_multiple_files=True,
         key="project_files",
-        help="Upload one project ZIP or the individual LGp/LLp CSVs and PSCAD workbook. SA.xlsx is optional.",
+        help="Upload one project ZIP or individual files: LGp.csv, LLp.csv and the PSCAD input workbook. SA.xlsx and RunEnvelopePeaks.csv.gz are optional.",
     )
     upload_payload = tuple((item.name, item.getvalue()) for item in (uploaded or []))
     try:
-        candidates = cached_source_discovery(upload_payload) if upload_payload else {role: [] for role in ("lg", "ll", "mm", "sa")}
+        candidates = cached_source_discovery(upload_payload) if upload_payload else {role: [] for role in ("lg", "ll", "mm", "sa", "run_peaks")}
     except ValueError as exc:
         st.sidebar.error(str(exc))
-        candidates = {role: [] for role in ("lg", "ll", "mm", "sa")}
-    labels = {"lg": "LG results CSV", "ll": "LL results CSV", "mm": "MM_blocks workbook", "sa": "SA workbook"}
+        candidates = {role: [] for role in ("lg", "ll", "mm", "sa", "run_peaks")}
+    labels = {
+        "lg": "LG results CSV",
+        "ll": "LL results CSV",
+        "mm": "MM_blocks workbook",
+        "sa": "SA workbook",
+        "run_peaks": "Run envelope peaks CSV.GZ",
+    }
     selected = {role: _source_selector(role, labels[role], candidates[role]) for role in candidates}
     if upload_payload and not any(candidates.values()):
         st.sidebar.warning("No supported project inputs were found in the uploaded files.")
@@ -475,7 +557,9 @@ def _source_panel() -> tuple[ProjectData, str]:
     return project, signature
 
 
-def _view_controls(project: ProjectData, signature: str) -> tuple[float, str, list[str], list[str]]:
+def _view_controls(
+    project: ProjectData, signature: str, active_heatmaps: bool = False
+) -> tuple[float, str, list[str], list[str]]:
     st.sidebar.markdown("#### View")
     cases_available, mms_available = cached_selection_catalogs(project.lg, project.ll, signature)
     voltages = nominal_voltages(project.mm_blocks, mms_available)
@@ -486,12 +570,15 @@ def _view_controls(project: ProjectData, signature: str) -> tuple[float, str, li
         format_func=lambda value: f"{value:g} kV",
         container=st.sidebar,
     )
-    reference = _valid_segmented_control(
-        "IC reference",
-        ["Safety margin", "Withstand"],
-        "ic_reference_choice",
-        container=st.sidebar,
-    ) or "Safety margin"
+    if active_heatmaps:
+        reference = st.session_state.get("ic_reference_choice", "Safety margin")
+    else:
+        reference = _valid_segmented_control(
+            "IC reference",
+            ["Safety margin", "Withstand"],
+            "ic_reference_choice",
+            container=st.sidebar,
+        ) or "Safety margin"
     selected_voltage = float(voltage) if voltage is not None else float("nan")
     return selected_voltage, reference, cases_available, mms_available
 
@@ -521,10 +608,21 @@ def _sidebar_controls(
     signature: str,
     active_analysis_view: bool,
     active_all_envelopes: bool,
+    active_heatmaps: bool,
     voltage: float,
     cases: list[str],
     selected_mms: list[str],
 ) -> dict[str, object]:
+    if active_heatmaps:
+        return {
+            "index": None,
+            "channel": "Max_all",
+            "show_ic_lg": False,
+            "show_ic_ll": False,
+            "show_sa": False,
+            "sa_by_mm": {},
+            "selected_curves": {},
+        }
     source_frames = [frame for frame in (project.lg, project.ll) if frame is not None and not frame.empty]
     sa_assignments, sa_options = _sa_catalog(project, voltage)
     if not sa_options and st.session_state.get("show_paired_limits", False):
@@ -536,6 +634,7 @@ def _sidebar_controls(
     show_ic = st.sidebar.toggle(
         "IC limits",
         key="show_ic_limits",
+        persist_state="session",
         on_change=_leave_paired_limit_mode,
     )
 
@@ -546,11 +645,13 @@ def _sidebar_controls(
         show_sa = st.sidebar.toggle(
             "SA limits",
             key="show_sa_limits",
+            persist_state="session",
             on_change=_leave_paired_limit_mode,
         )
         show_paired = st.sidebar.toggle(
             "SA on LGp + IC on LLp",
             key="show_paired_limits",
+            persist_state="session",
             help="Show selected SA curves on LGp and the selected IC reference on LLp.",
             on_change=_enable_paired_limit_mode,
         )
@@ -658,6 +759,32 @@ def _sa_controls(
     )
     st.sidebar.caption(f"Mapped to {voltage:g} kV MM points; selected MM assignments are checked.")
     return {mm_id: list(selected) for mm_id in selected_mm_set}
+
+
+def _render_ic_heatmap_legend(
+    *,
+    show_percentages: bool = False,
+    observation_label: str,
+) -> None:
+    denominator_label = observation_label[:1].lower() + observation_label[1:]
+    percentage_note = (
+        '<span style="flex-basis:100%;color:#667085">Percentages: actual withstand (top), safety threshold including actual (bottom); denominator: '
+        f'{denominator_label}.</span>'
+        if show_percentages
+        else ""
+    )
+    st.markdown(
+        f"""
+<div role="group" aria-label="IC heatmap legend" style="display:flex;flex-wrap:wrap;align-items:center;gap:0.55rem 1.1rem;margin:0.25rem 0 0.4rem;color:#344054;font-size:0.82rem">
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:#D9EAD3;border-radius:2px"></span>No exceedance</span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Safety-only incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,#FCE8A8 0%,#E3A622 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Actual withstand incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,#F2B8B5 0%,#C62828 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:#E5E7EB;border-radius:2px"></span>No eligible data</span>
+    {percentage_note}
+</div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _downloads(
@@ -977,6 +1104,392 @@ def _render_summary_view(
     )
 
 
+def _heatmap_scope(frame: pd.DataFrame, cases: list[str], mms: list[str]) -> pd.DataFrame:
+    if frame.empty:
+        return frame.copy()
+    return frame.loc[
+        frame["Case"].astype(str).isin(set(cases))
+        & frame["MM_ID"].astype(str).isin(set(mms))
+    ].copy()
+
+
+def _reconcile_heatmap_structure(dimensions: list[str], run_axes: tuple[str, ...] = ()) -> None:
+    defaults = {
+        "ic_heatmap_y_axis": "None",
+        "ic_heatmap_x_axis": "Case",
+        "ic_heatmap_group_x": "None",
+        "ic_heatmap_split_by": "None",
+    }
+    used: set[str] = set()
+    for key, default in defaults.items():
+        selected = st.session_state.get(key, default)
+        if selected not in {"None", "Case", "MM element", *dimensions, *run_axes}:
+            selected = default
+        if selected in dimensions:
+            if selected in used:
+                selected = default
+            else:
+                used.add(selected)
+        st.session_state[key] = selected
+
+
+def _excel_safe_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    result = frame.copy()
+    for column in result.columns:
+        if result[column].dtype == object:
+            result[column] = result[column].map(
+                lambda value: ", ".join(map(str, value))
+                if isinstance(value, (tuple, list, set))
+                else (None if value is pd.NA else value)
+            )
+    return result
+
+
+def _heatmap_export_cells(panels) -> pd.DataFrame:
+    exported = []
+    for panel in panels:
+        cells = panel.cells.copy()
+        cells.insert(0, "Split value", panel.split_value or "")
+        cells.insert(1, "Split dimension", panel.split_by or "")
+        exported.append(cells)
+    return pd.concat(exported, ignore_index=True) if exported else pd.DataFrame()
+
+
+def _render_ic_heatmaps(
+    project: ProjectData,
+    signature: str,
+    voltage: float,
+    cases: list[str],
+    mms: list[str],
+    plot_container_width: int | None,
+) -> None:
+    run_resolved = bool(project.source_names.get("run_peaks"))
+    if run_resolved and (project.run_peaks is None or project.run_peaks.empty):
+        st.error(
+            "RunEnvelopePeaks.csv.gz was supplied but could not be loaded. Check Data & references → Validation; "
+            "the app will not substitute merged-envelope screening for an invalid run-resolved file."
+        )
+        return
+
+    assessment_row = st.columns([1, 1, 1.1], gap="small", vertical_alignment="bottom")
+    withstand = _valid_segmented_control(
+        "Withstand", ["SDPF", "SIWL"], "ic_heatmap_withstand", container=assessment_row[0]
+    ) or "SDPF"
+    st.session_state.setdefault("ic_heatmap_measurement", "LL")
+    measurement = _valid_segmented_control(
+        "Measurement", ["LG", "LL"], "ic_heatmap_measurement", container=assessment_row[1]
+    ) or "LL"
+    if run_resolved:
+        rank_point = "0.004 s (SFO)" if withstand == "SIWL" else "0.020 s (TOV)"
+        assessment_row[2].caption(f"Fixed ranked point: {rank_point}")
+        changeover_ms = 20.0
+    else:
+        changeover_ms = assessment_row[2].number_input(
+            "Changeover (ms)",
+            min_value=0.0,
+            value=20.0,
+            step=1.0,
+            key="ic_heatmap_changeover_ms",
+            persist_state="session",
+            help="Uses the ranked-envelope index: values before the changeover use SIWL; the changeover point and later values use SDPF. The index is not elapsed time.",
+        )
+        if not np.isfinite(changeover_ms) or changeover_ms <= 0:
+            st.error("Changeover must be a finite value greater than 0 ms.")
+            return
+    if not cases or not mms:
+        st.info("Select at least one case and one MM point to screen the envelopes.")
+        return
+
+    if run_resolved:
+        with st.spinner("Screening per-run envelope peaks…"):
+            screening = cached_run_peak_screening(
+                project.run_peaks,
+                project.mm_blocks,
+                signature,
+                measurement,
+                withstand,
+                SAFETY_FACTOR,
+            )
+    else:
+        envelope_source = project.ll if measurement == "LL" else project.lg
+        if envelope_source is None or envelope_source.empty:
+            st.info(f"Upload a valid {measurement} results CSV to screen its representative envelopes.")
+            return
+        with st.spinner("Screening representative envelopes…"):
+            screening = cached_ic_screening(
+                envelope_source,
+                project.mm_blocks,
+                signature,
+                measurement,
+                withstand,
+                float(changeover_ms),
+                SAFETY_FACTOR,
+            )
+
+    eligible = _heatmap_scope(screening.eligible, cases, mms)
+    excluded = _heatmap_scope(screening.excluded, cases, mms)
+    excluded = add_missing_envelope_exclusions(
+        eligible,
+        excluded,
+        cases,
+        mms,
+        project.mm_blocks,
+        measurement,
+        withstand,
+        run_resolved=run_resolved,
+    )
+    fault_details = _heatmap_scope(screening.fault_details, cases, mms)
+    dimensions, dimension_names, dimension_positions, dimension_note = case_name_dimensions(
+        cached_selection_catalogs(project.lg, project.ll, signature)[0]
+    )
+
+    if "ic_heatmap_y_axis" not in st.session_state:
+        st.session_state["ic_heatmap_y_axis"] = "None"
+    if "ic_heatmap_x_axis" not in st.session_state:
+        st.session_state["ic_heatmap_x_axis"] = "Case"
+    if "ic_heatmap_group_x" not in st.session_state:
+        st.session_state["ic_heatmap_group_x"] = "None"
+    if "ic_heatmap_split_by" not in st.session_state:
+        st.session_state["ic_heatmap_split_by"] = "None"
+    run_axis_options = ("Run", "Fault type") if run_resolved else ()
+    _reconcile_heatmap_structure(dimension_names, run_axis_options)
+
+    if run_resolved:
+        y_options = ["None", "MM element", "Run"]
+        if screening.has_fault_metadata:
+            y_options.append("Fault type")
+    else:
+        y_options = ["None", "MM element", *dimension_names]
+    if st.session_state["ic_heatmap_y_axis"] not in y_options:
+        st.session_state["ic_heatmap_y_axis"] = "None"
+    y_selected = st.session_state["ic_heatmap_y_axis"]
+    x_options = ["Case", *[
+        value for value in dimension_names
+        if value not in {y_selected, st.session_state["ic_heatmap_group_x"], st.session_state["ic_heatmap_split_by"]}
+    ]]
+    x_selected = st.session_state["ic_heatmap_x_axis"]
+    group_options = ["None", *[
+        value for value in dimension_names
+        if value not in {y_selected, x_selected, st.session_state["ic_heatmap_split_by"]}
+    ]]
+    group_selected = st.session_state["ic_heatmap_group_x"]
+    split_options = ["None", *[
+        value for value in dimension_names
+        if value not in {y_selected, x_selected, group_selected}
+    ]]
+    if st.session_state["ic_heatmap_x_axis"] not in x_options:
+        st.session_state["ic_heatmap_x_axis"] = "Case"
+    if st.session_state["ic_heatmap_group_x"] not in group_options:
+        st.session_state["ic_heatmap_group_x"] = "None"
+    if st.session_state["ic_heatmap_split_by"] not in split_options:
+        st.session_state["ic_heatmap_split_by"] = "None"
+
+    structure_row = st.columns([1, 1, 1, 1], gap="small")
+    y_axis = structure_row[0].selectbox("Y-axis", y_options, key="ic_heatmap_y_axis", persist_state="session")
+    x_axis = structure_row[1].selectbox("X-axis", x_options, key="ic_heatmap_x_axis", persist_state="session")
+    group_x_label = structure_row[2].selectbox("Group X by", group_options, key="ic_heatmap_group_x", persist_state="session")
+    split_label = structure_row[3].selectbox("Split by", split_options, key="ic_heatmap_split_by", persist_state="session")
+    group_x_by = None if group_x_label == "None" else group_x_label
+    split_by = None if split_label == "None" else split_label
+    if dimension_note:
+        st.caption(dimension_note)
+    if run_resolved and not screening.has_fault_metadata:
+        st.caption("Fault type is unavailable because the run-peak file has no fault mapping.")
+
+    scoped_sources = pd.concat([eligible, excluded], ignore_index=True, sort=False)
+    if split_by:
+        if split_by in scoped_sources.columns:
+            split_source = scoped_sources[split_by]
+        else:
+            split_lookup = dimensions.set_index("Case")[split_by]
+            split_source = scoped_sources["Case"].astype(str).map(split_lookup)
+        split_values_available = sorted(
+            set(split_source.dropna().astype(str)), key=natural_sort_key
+        )
+        split_values = _selection_pills(
+            f"{split_by} values",
+            split_values_available,
+            f"ic_heatmap_split_values_{split_by}",
+            container=st,
+            controls_inline=True,
+        )
+    else:
+        split_values = []
+
+    aggregation_y_axis = "Recorded fault type" if y_axis == "Fault type" else y_axis
+    observation_label = "Eligible run/MM observations" if run_resolved else "Eligible Case × MM envelopes"
+    panels = aggregate_ic_heatmaps(
+        eligible,
+        excluded,
+        dimensions,
+        y_axis=None if aggregation_y_axis == "None" else aggregation_y_axis,
+        x_axis=x_axis,
+        group_x_by=group_x_by,
+        split_by=split_by,
+        split_values=split_values,
+        dimension_positions=dimension_positions,
+        run_axes=("Run", "Recorded fault type") if run_resolved else (),
+        observation_label=observation_label,
+        run_resolved=run_resolved,
+    )
+    figures = [
+        build_ic_heatmap_figure(
+            panel,
+            voltage=voltage,
+            measurement=measurement,
+            withstand=withstand,
+            changeover_ms=float(changeover_ms),
+            safety_factor=SAFETY_FACTOR,
+            include_context=False,
+        )
+        for panel in panels
+    ]
+    if split_by and not split_values:
+        st.info("Select at least one split value to display heatmaps.")
+    elif not panels:
+        st.info("No heatmap cells are available for the selected structure and scope.")
+    if figures:
+        _render_ic_heatmap_legend(
+            show_percentages=run_resolved or y_axis not in ("None", "MM element"),
+            observation_label=observation_label,
+        )
+
+    cells_export = _heatmap_export_cells(panels)
+    if run_resolved:
+        exclusion_scope = excluded.get("Exclusion scope", pd.Series(dtype=str)).fillna("")
+        excluded_run_observations = int(exclusion_scope.eq("Run/MM observation").sum())
+        missing_case_mm_pairs = int(exclusion_scope.eq("Missing Case × MM pair").sum())
+    metadata = {
+        "View": "IC Heatmaps",
+        "Voltage (kV)": voltage,
+        "Measurement": measurement,
+        "Withstand": withstand,
+        "Safety factor": SAFETY_FACTOR,
+        "Y-axis": y_axis,
+        "X-axis": x_axis,
+        "Group X by": group_x_by or "None",
+        "Split by": split_by or "None",
+        "Split values displayed": split_values,
+        "Cases": cases,
+        "MM points": mms,
+        observation_label: len(eligible),
+        ("Excluded run/MM observations" if run_resolved else "Excluded Case × MM envelopes"): (
+            excluded_run_observations if run_resolved else len(excluded)
+        ),
+        "Interpretation": (
+            f"Each eligible Case/Run/MM record is counted once at the fixed {rank_point} ranked point. "
+            "Percentages use eligible records in each cell; they are not simulation-run probabilities or an insulation compliance conclusion."
+            if run_resolved
+            else "Each eligible Case × MM representative envelope counts once if any ranked-index sample exceeds its threshold. Run and fault fields identify source ranked samples; percentages are not simulation-run probabilities or an insulation compliance conclusion."
+        ),
+        "LG source": project.source_names.get("lg", ""),
+        "LL source": project.source_names.get("ll", ""),
+        "MM workbook": project.source_names.get("mm", ""),
+    }
+    if run_resolved:
+        metadata["Missing Case × MM pairs"] = missing_case_mm_pairs
+        metadata["IC peak point"] = rank_point
+        metadata["Run-resolved peaks source"] = project.source_names.get("run_peaks", "")
+    else:
+        metadata["Changeover (ms)"] = float(changeover_ms)
+    additional_sheets = {
+        "IC screening": _excel_safe_frame(eligible),
+        "IC heatmap cells": _excel_safe_frame(cells_export),
+        "IC exclusions": _excel_safe_frame(excluded),
+        "IC fault attribution": _excel_safe_frame(fault_details),
+    }
+    if len(figures) == 2 and plot_container_width and plot_container_width >= 1500 and all(
+        len(panel.column_labels) <= 5
+        and max((len(label) for label in panel.column_labels), default=0) <= 12
+        for panel in panels
+    ):
+        for left, right in zip(st.columns(2, gap="medium"), figures):
+            with left:
+                st.plotly_chart(
+                    right,
+                    width="stretch",
+                    height=int(right.layout.height),
+                    config={"displaylogo": False, "modeBarButtonsToRemove": ["toImage"]},
+                    alt=f"IC screening heatmap at {voltage:g} kV, {withstand} {measurement}",
+                )
+    else:
+        for figure in figures:
+            if plot_container_width and int(figure.layout.width) > plot_container_width:
+                with st.container(horizontal=True, wrap=False):
+                    st.plotly_chart(
+                        figure,
+                        width=int(figure.layout.width),
+                        height=int(figure.layout.height),
+                        config={"displaylogo": False, "modeBarButtonsToRemove": ["toImage"]},
+                        alt=f"IC screening heatmap at {voltage:g} kV, {withstand} {measurement}",
+                    )
+            else:
+                st.plotly_chart(
+                    figure,
+                    width="stretch",
+                    height=int(figure.layout.height),
+                    config={"displaylogo": False, "modeBarButtonsToRemove": ["toImage"]},
+                    alt=f"IC screening heatmap at {voltage:g} kV, {withstand} {measurement}",
+                )
+
+    download_columns = st.columns(2, gap="small")
+    download_columns[0].download_button(
+        "Download results (.xlsx)",
+        lambda: export_xlsx_bytes(
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            validation_frame(project.issues),
+            metadata,
+            additional_sheets=additional_sheets,
+        ),
+        "ic_screening_results.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"ic_heatmap_xlsx_{signature[:12]}_{measurement}_{withstand}",
+        type="primary",
+        width="stretch",
+    )
+    download_columns[1].download_button(
+        "Download charts (.zip)",
+        lambda: export_ic_heatmap_charts_zip(
+            panels,
+            voltage=voltage,
+            measurement=measurement,
+            withstand=withstand,
+            changeover_ms=float(changeover_ms),
+            safety_factor=SAFETY_FACTOR,
+        ),
+        "ic_screening_heatmaps.zip",
+        "application/zip",
+        key=f"ic_heatmap_zip_{signature[:12]}_{measurement}_{withstand}",
+        disabled=not panels,
+        width="stretch",
+    )
+
+    if not excluded.empty:
+        excluded_title = (
+            f"Run/MM exclusions and missing Case/MM pairs ({len(excluded)})"
+            if run_resolved
+            else f"Excluded Case × MM pairs ({len(excluded)})"
+        )
+        with st.expander(excluded_title, expanded=False):
+            if run_resolved:
+                st.caption(
+                    f"{excluded_run_observations:,} run/MM observations were excluded; "
+                    f"{missing_case_mm_pairs:,} selected Case × MM pairs have no records in the run-peaks file."
+                )
+            st.dataframe(
+                excluded,
+                hide_index=True,
+                width="stretch",
+                alt=(
+                    "Case, run and MM observations excluded because the selected ranked peak or its IC limit is unavailable."
+                    if run_resolved
+                    else "Case and MM combinations excluded from IC screening because samples or valid limits are unavailable."
+                ),
+            )
+
+
 def _render_data_references(project: ProjectData, signature: str) -> None:
     st.subheader("Data & references")
     st.caption("Source files, project conventions, SA references and validation are collected here.")
@@ -1050,7 +1563,7 @@ def main() -> None:
     st.title("Voltage Envelopes")
     project, signature = _source_panel()
     tabs = st.tabs(
-        ["Summary", "All envelopes", "Data & references"],
+        ["Summary", "All envelopes", "IC Heatmaps", "Data & references"],
         default="Summary",
         key="primary_tabs",
         on_change="rerun",
@@ -1061,8 +1574,10 @@ def main() -> None:
         for frame in (project.lg, project.ll, project.mm_blocks)
     )
     if has_dashboard_data:
-        plot_container_width = _measure_plot_container_width() if active_tab_index < 2 else None
-        voltage, reference, cases_available, mms_available = _view_controls(project, signature)
+        plot_container_width = _measure_plot_container_width() if active_tab_index < 3 else None
+        voltage, reference, cases_available, mms_available = _view_controls(
+            project, signature, active_heatmaps=active_tab_index == 2
+        )
     else:
         plot_container_width = None
         voltage, reference = float("nan"), "Safety margin"
@@ -1078,9 +1593,15 @@ def main() -> None:
         }
     blocking_result = _blocking_result(project)
     if has_dashboard_data:
-        if active_tab_index < 2:
+        if active_tab_index < 3:
             with tabs[active_tab_index]:
-                cases, mms = _main_selection_controls(project, voltage, cases_available, mms_available)
+                with st.expander("Cases and MM points", expanded=False, key="case_mm_selection"):
+                    cases, mms = _main_selection_controls(project, voltage, cases_available, mms_available)
+                voltage_mms = mms_at_voltage(project.mm_blocks, mms_available, voltage)
+                st.caption(
+                    f"Selected: {len(cases)}/{len(cases_available)} cases · "
+                    f"{len(mms)}/{len(voltage_mms)} MM points"
+                )
         else:
             previous_cases = st.session_state.get("selected_cases", cases_available)
             cases = [case for case in previous_cases if case in cases_available]
@@ -1092,6 +1613,7 @@ def main() -> None:
             signature,
             active_tab_index < 2,
             active_tab_index == 1,
+            active_tab_index == 2,
             voltage,
             cases,
             mms,
@@ -1134,6 +1656,18 @@ def main() -> None:
                     controls["show_sa"],
                     controls["sa_by_mm"],
                     controls["selected_curves"],
+                    plot_container_width,
+                )
+        elif active_tab_index == 2:
+            if blocking_result:
+                st.info(_blocking_result_message(project, "IC screening heatmaps"))
+            else:
+                _render_ic_heatmaps(
+                    project,
+                    signature,
+                    voltage,
+                    cases,
+                    mms,
                     plot_container_width,
                 )
         else:

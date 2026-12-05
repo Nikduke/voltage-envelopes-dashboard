@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 from io import BytesIO
 from pathlib import Path
@@ -67,6 +68,27 @@ def _project_zip(files: dict[str, bytes] | None = None) -> bytes:
     return archive.getvalue()
 
 
+def _run_peak_csv(*, fault_mapping: bool = True) -> bytes:
+    rows = pd.DataFrame(
+        [
+            {"Case": "Case 1", "Run": 1, "Fault_type": "AG" if fault_mapping else "", "MM_ID": "MM_A", "LG_SFO_kV_peak": 110, "LG_TOV_kV_peak": 110, "LL_SFO_kV_peak": 100, "LL_TOV_kV_peak": 100},
+            {"Case": "Case 1", "Run": 2, "Fault_type": "AG" if fault_mapping else "", "MM_ID": "MM_A", "LG_SFO_kV_peak": 90, "LG_TOV_kV_peak": 90, "LL_SFO_kV_peak": 90, "LL_TOV_kV_peak": 90},
+            {"Case": "Case 1", "Run": 3, "Fault_type": "AB" if fault_mapping else "", "MM_ID": "MM_A", "LG_SFO_kV_peak": 80, "LG_TOV_kV_peak": 80, "LL_SFO_kV_peak": 80, "LL_TOV_kV_peak": 80},
+        ]
+    )
+    return gzip.compress(rows.to_csv(index=False).encode("utf-8"))
+
+
+def _project_zip_for_cases(cases: list[str]) -> bytes:
+    files = _project_files()
+    for filename in ("LGp.csv", "LLp.csv"):
+        source = pd.read_csv(BytesIO(files[filename]))
+        files[filename] = pd.concat(
+            [source.assign(Case=case) for case in cases], ignore_index=True
+        ).to_csv(index=False).encode("utf-8")
+    return _project_zip(files)
+
+
 def _run_app_with_uploads(files: list[tuple[str, bytes, str]], timeout: float = 3) -> AppTest:
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     at = AppTest.from_file(str(app_path)).run(timeout=timeout)
@@ -91,7 +113,7 @@ def _descendants(element):
 
 def _assert_dashboard_controls(at: AppTest) -> None:
     assert not at.exception
-    assert [tab.label for tab in at.tabs] == ["Summary", "All envelopes", "Data & references"]
+    assert [tab.label for tab in at.tabs] == ["Summary", "All envelopes", "IC Heatmaps", "Data & references"]
     assert not {"Cases", "MM points"} & {tab.label for tab in at.tabs}
     segmented = {item.label: item for item in at.get("segmented_control")}
     assert set(segmented) == {"IC reference"}
@@ -141,9 +163,190 @@ def test_empty_app_starts_with_upload_prompt_and_dashboard_tabs():
     assert not at.sidebar.get("pills")
     assert not at.sidebar.get("segmented_control")
     assert not at.sidebar.get("toggle")
-    assert [tab.label for tab in at.tabs] == ["Summary", "All envelopes", "Data & references"]
+    assert [tab.label for tab in at.tabs] == ["Summary", "All envelopes", "IC Heatmaps", "Data & references"]
     assert any("Upload project inputs in the sidebar" in item.value for item in at.info)
     assert not at.warning
+
+
+def test_ic_heatmaps_tab_reuses_case_mm_controls_and_hides_unrelated_sidebar_settings(monkeypatch):
+    import plotly.graph_objects as go
+
+    image_calls = []
+    monkeypatch.setattr(go.Figure, "to_image", lambda self, **kwargs: image_calls.append("render") or b"png")
+    at = _run_app_with_uploads([("project.zip", _project_zip(), "application/zip")])
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert [tab.label for tab in at.tabs] == [
+        "Summary",
+        "All envelopes",
+        "IC Heatmaps",
+        "Data & references",
+    ]
+    assert at.session_state["selected_cases"] == ["Case 1"]
+    assert at.session_state["selected_mms"] == ["MM_A"]
+    assert at.session_state["ic_heatmap_measurement"] == "LL"
+    selectors = next(item for item in at.get("expander") if item.label == "Cases and MM points")
+    assert not selectors.proto.expanded
+    assert any("Selected: 1/1 cases" in item.value and "1/1 MM points" in item.value for item in at.caption)
+    assert {item.label for item in at.get("segmented_control")} == {"Withstand", "Measurement"}
+    assert not at.sidebar.get("toggle")
+    assert [item.label for item in at.sidebar.get("pills")] == ["Voltage level"]
+    assert not at.get("select_slider")
+    assert len(at.get("plotly_chart")) == 1
+    heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
+    assert any(trace.get("type") == "heatmap" for trace in heatmap["data"])
+    legend = " ".join(item.value for item in at.markdown)
+    assert 'aria-label="IC heatmap legend"' in legend
+    assert all(label in legend for label in ("No exceedance", "Safety-only incidence", "Actual withstand incidence", "No eligible data"))
+    assert legend.count(">0%</span>") == 2
+    assert legend.count(">100%</span>") == 2
+    assert "linear-gradient(90deg,#FCE8A8 0%,#E3A622 100%)" in legend
+    assert "linear-gradient(90deg,#F2B8B5 0%,#C62828 100%)" in legend
+    assert "Percentages:" not in legend
+    assert not any("Assessment:" in item.value or "Displayed split panels:" in item.value for item in at.caption)
+    elements = list(_descendants(at.main))
+    heatmap_index = next(index for index, item in enumerate(elements) if item is at.get("plotly_chart")[0])
+    results_index = next(
+        index for index, item in enumerate(elements) if getattr(item, "label", None) == "Download results (.xlsx)"
+    )
+    assert heatmap_index < results_index
+    assert {item.label for item in at.get("download_button")} == {
+        "Download results (.xlsx)",
+        "Download charts (.zip)",
+    }
+    assert image_calls == []
+    measurement = next(item for item in at.get("segmented_control") if item.label == "Measurement")
+    measurement.set_value("LG").run(timeout=30)
+    assert not at.exception
+    assert at.session_state["ic_heatmap_measurement"] == "LG"
+
+
+def test_ic_screening_cache_reuses_full_measurement_source_and_keys_settings(monkeypatch):
+    import app
+
+    app.cached_ic_screening.clear()
+    calls = []
+    original = app.screen_ic_envelopes
+
+    def counted(*args, **kwargs):
+        calls.append((args[2], args[3], args[4], args[5]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(app, "screen_ic_envelopes", counted)
+    source = pd.DataFrame(
+        {
+            "Case": ["C1"] * 2,
+            "MM_name_all": ["MM_A"] * 2,
+            "Time (s)": [0.02, 0.03],
+            "Max_all": [120.0, 130.0],
+            "Run": [1, 2],
+            "Fault_type": ["AG", "AB"],
+        }
+    )
+    mm_blocks = pd.DataFrame(
+        [{"Group": "MM_A", "Un": 66, "SDPF_LG": 70, "SDPF_LL": 70, "SIWL_LG": 100, "SIWL_LL": 100}]
+    )
+
+    first = app.cached_ic_screening(source, mm_blocks, "source-a", "LG", "SDPF", 20, 1.15)
+    repeated = app.cached_ic_screening(source, mm_blocks, "source-a", "LG", "SDPF", 20, 1.15)
+    assert calls == [("LG", "SDPF", 20, 1.15)]
+    assert first.eligible.equals(repeated.eligible)
+    app.cached_ic_screening(source, mm_blocks, "source-a", "LL", "SDPF", 20, 1.15)
+    app.cached_ic_screening(source, mm_blocks, "source-a", "LL", "SDPF", 19, 1.15)
+    app.cached_ic_screening(source, mm_blocks, "source-b", "LL", "SDPF", 19, 1.15)
+    app.cached_ic_screening(source, mm_blocks, "source-b", "LL", "SDPF", 19, 1.2)
+    assert len(calls) == 5
+
+
+def test_heatmap_split_values_default_to_all_and_filter_only_displayed_panels():
+    at = _run_app_with_uploads(
+        [("project.zip", _project_zip_for_cases(["C1_S1_V1", "C2_S2_V2"]), "application/zip")]
+    )
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    at.session_state["ic_heatmap_split_by"] = "S"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert at.session_state["ic_heatmap_split_values_S"] == ["S1", "S2"]
+    assert len(at.get("plotly_chart")) == 2
+    assert {item.key for item in at.get("button")} >= {
+        "ic_heatmap_split_values_S_all",
+        "ic_heatmap_split_values_S_clear",
+    }
+
+    at.button(key="ic_heatmap_split_values_S_clear").click().run(timeout=30)
+    assert at.session_state["ic_heatmap_split_values_S"] == []
+    assert not at.get("plotly_chart")
+    at.button(key="ic_heatmap_split_values_S_all").click().run(timeout=30)
+    assert at.session_state["ic_heatmap_split_values_S"] == ["S1", "S2"]
+    assert len(at.get("plotly_chart")) == 2
+
+    at.session_state["ic_heatmap_split_values_S"] = ["S1"]
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert at.session_state["ic_heatmap_split_values_S"] == ["S1"]
+    assert len(at.get("plotly_chart")) == 1
+
+
+def test_tab_roundtrip_preserves_shared_and_heatmap_selections():
+    files = _project_files_for_mms([("MM_A", 66.0), ("MM_B", 230.0)])
+    for filename in ("LGp.csv", "LLp.csv"):
+        source = pd.read_csv(BytesIO(files[filename]))
+        files[filename] = pd.concat(
+            [source.assign(Case=case) for case in ("C1_S1_V1", "C2_S2_V2")],
+            ignore_index=True,
+        ).to_csv(index=False).encode("utf-8")
+    at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")], timeout=30)
+
+    at.session_state["voltage_level"] = 230.0
+    at.session_state["selected_cases"] = ["C2_S2_V2"]
+    at.session_state["selected_mms"] = ["MM_B"]
+    at.session_state["primary_tabs"] = "All envelopes"
+    at.run(timeout=30)
+    at.session_state["detail_channel"] = "Max_B"
+    at.session_state["detail_index_grid"] = (0.02, 0.04)
+    at.run(timeout=30)
+
+    heatmap_state = {
+        "ic_heatmap_y_axis": "MM element",
+        "ic_heatmap_x_axis": "Case",
+        "ic_heatmap_group_x": "None",
+        "ic_heatmap_split_by": "S",
+        "ic_heatmap_split_values_S": ["S2"],
+        "ic_heatmap_measurement": "LG",
+        "ic_heatmap_withstand": "SIWL",
+        "ic_heatmap_changeover_ms": 25.0,
+    }
+    for key, value in heatmap_state.items():
+        at.session_state[key] = value
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    shared_state = {
+        "voltage_level": 230.0,
+        "selected_cases": ["C2_S2_V2"],
+        "selected_mms": ["MM_B"],
+    }
+    for tab in ("Summary", "Data & references", "IC Heatmaps"):
+        at.session_state["primary_tabs"] = tab
+        at.run(timeout=30)
+        assert not at.exception
+        for key, value in shared_state.items():
+            assert at.session_state[key] == value
+        for key, value in heatmap_state.items():
+            assert at.session_state[key] == value
+
+    at.session_state["primary_tabs"] = "All envelopes"
+    at.run(timeout=30)
+    assert not at.exception
+    assert at.session_state["detail_channel"] == "Max_B"
+    assert at.session_state["detail_index_grid"] == (0.02, 0.04)
+    for key, value in shared_state.items():
+        assert at.session_state[key] == value
 
 
 def test_sa_template_is_not_built_during_data_reference_render(monkeypatch):
@@ -320,6 +523,110 @@ def test_05_project_zip_renders_current_summary_and_all_views():
     assert at.session_state["show_ic_limits"] is True
     fallback_figures = [json.loads(item.proto.spec) for item in at.get("plotly_chart")]
     assert all(any(trace["name"].startswith("IC ") for trace in figure["data"]) for figure in fallback_figures)
+
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    assert not at.exception
+    assert len(at.get("plotly_chart")) == 1
+    assert not at.sidebar.get("toggle")
+    assert {item.label for item in at.get("selectbox")} == {"Y-axis", "X-axis", "Group X by", "Split by"}
+    assert not any("RunEnvelopes" in item.value for item in at.info)
+
+
+def test_fault_type_is_not_offered_as_a_heatmap_axis_and_legacy_state_resets():
+    at = _run_app_with_uploads(
+        [("project.zip", _project_zip_for_cases(["C1_F01", "C3_F03", "C4_F02"]), "application/zip")],
+        timeout=30,
+    )
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.session_state["ic_heatmap_y_axis"] = "Recorded fault type"
+    at.run(timeout=30)
+
+    assert not at.exception
+    y_options = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis").options
+    assert "Recorded fault type" not in y_options
+    assert at.session_state["ic_heatmap_y_axis"] == "None"
+    assert len(at.get("plotly_chart")) == 1
+
+    at.session_state["ic_heatmap_y_axis"] = "C"
+    at.session_state["ic_heatmap_x_axis"] = "F"
+    at.run(timeout=30)
+    assert not at.exception
+    heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
+    assert any(trace.get("mode") == "text" for trace in heatmap["data"])
+    legend = " ".join(item.value for item in at.markdown)
+    assert "Percentages: actual withstand (top)" in legend
+    assert "denominator: eligible Case × MM envelopes" in legend
+
+
+def test_run_peak_upload_enables_run_and_fault_axes_and_uses_fixed_rank_point():
+    files = _project_files()
+    files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv()
+    at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert not any(item.label == "Changeover (ms)" for item in at.number_input)
+    assert any("Fixed ranked point: 0.020 s (TOV)" in item.value for item in at.caption)
+    y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert {"Run", "Fault type", "MM element", "None"}.issubset(set(y_axis.options))
+
+    y_axis.set_value("Fault type").run(timeout=30)
+    assert not at.exception
+    assert at.session_state["ic_heatmap_y_axis"] == "Fault type"
+    heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
+    assert any(trace.get("mode") == "text" for trace in heatmap["data"])
+    legend = " ".join(item.value for item in at.markdown)
+    assert "denominator: eligible run/MM observations" in legend
+    assert "eligible Case × MM envelopes" not in legend
+
+
+def test_run_peak_fault_axis_is_hidden_without_fault_mapping():
+    files = _project_files()
+    files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv(fault_mapping=False)
+    at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert "Run" in y_axis.options
+    assert "Fault type" not in y_axis.options
+    assert any("no fault mapping" in item.value for item in at.caption)
+
+
+def test_missing_run_peak_case_mm_pair_is_not_counted_as_a_run_observation():
+    files = _project_files()
+    peaks = pd.read_csv(BytesIO(gzip.decompress(_run_peak_csv())))
+    peaks["Case"] = "Other case"
+    files["RunEnvelopePeaks.csv.gz"] = gzip.compress(peaks.to_csv(index=False).encode("utf-8"))
+    at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert any(
+        "0 run/MM observations were excluded; 1 selected Case × MM pairs have no records"
+        in item.value
+        for item in at.caption
+    )
+
+
+def test_mm_case_heatmap_shows_group_headers_without_percentages():
+    at = _run_app_with_uploads(
+        [("project.zip", _project_zip_for_cases(["C1_F01", "C3_F03", "C4_F02"]), "application/zip")],
+        timeout=30,
+    )
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.session_state["ic_heatmap_y_axis"] = "MM element"
+    at.session_state["ic_heatmap_x_axis"] = "Case"
+    at.session_state["ic_heatmap_group_x"] = "C"
+    at.run(timeout=30)
+    assert not at.exception
+    heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
+    assert [item["text"] for item in heatmap["layout"]["annotations"]] == ["C1", "C3", "C4"]
+    assert not any(trace.get("mode") == "text" for trace in heatmap["data"])
 
 
 def test_sidebar_controls_and_all_envelopes_exceedance_table_with_zip_upload():

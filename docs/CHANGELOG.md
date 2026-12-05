@@ -1,5 +1,59 @@
 # Changelog and deferred work
 
+## 2026-12-05 — final run-resolved heatmap audit
+
+- Corrected the run-mode legend denominator to “eligible run/MM observations”; legacy Case-token percentages retain “eligible Case × MM envelopes.” The same distinction is present in heatmap chart-export annotations and workbook metadata.
+- Separate excluded run/MM observations from selected Case × MM pairs absent from the run-peaks file. Missing pairs are no longer counted as excluded run records.
+- Verified both run-resolved and legacy modes using the supplied 07 test inputs; recorded the actual 66 kV LL chart ZIP, eligible-record counts, and warm rerun timing in [VALIDATION.md](VALIDATION.md) and [PERFORMANCE.md](PERFORMANCE.md).
+- Regression suite: 102 passed; five non-blocking OpenPyXL Data Validation warnings while reading the supplied workbook.
+
+## 2026-12-05 — add optional run-resolved IC Heatmaps source
+
+- Add `RunEnvelopePeaks.csv.gz` as an optional IC Heatmaps source. It stores one row per Case/Run/MM with SFO and TOV peak values for LG and LL. SIWL screens the SFO point at ranked index 0.004 s; SDPF screens TOV at 0.020 s. Supplying this file replaces the merged source for IC Heatmaps only; Summary and All envelopes remain unchanged.
+- In this mode, heatmap cells calculate incidence over eligible run/MM observations and can use Run or Fault type on Y. Fault type is offered only when labels are present. The standalone exporter reads the established `Statistic*.out` mapping and uses the same fault-code labels as the Results Analysis app; the envelope cache alone does not store the mapping.
+- Without the optional file, the established ranked representative-envelope heatmaps remain unchanged. Invalid supplied run-peaks input blocks heatmap screening instead of silently changing interpretation.
+- Add source validation, cached screening, AppTest coverage, and update the data contract, app reference, architecture, traceability, performance and validation records.
+
+## 2026-12-05 — use the supplied representative envelopes for IC Heatmaps
+
+- Inspected `07_Test_data`: each LGp/LLp source has one 250-sample ranked curve per Case × MM. Run and fault fields vary by ranked point and identify point provenance; they are not complete per-run curves.
+- Withdraw the 4 December per-run source proposal. IC Heatmaps use the existing `LGp.csv` / `LLp.csv` inputs and count each eligible Case × MM representative envelope once.
+- Removed the unused `RunEnvelopes.csv.gz` generation path from PSCAD Results Analysis; its optional dashboard-file setting now writes only the two ranked representative CSVs.
+- Document that heatmap percentages describe representative-envelope incidence, not run incidence or run probability; source Run/Fault labels identify points above the selected thresholds only.
+- Updated regression tests and the current data, architecture, performance and traceability documentation.
+
+## 2026-12-05 — use incidence gradients for IC Heatmaps
+
+- Remove `Fault_type` from the heatmap row choices because it describes ranked-point provenance, not separate fault-specific envelopes.
+- Keep MM-by-Case heatmaps free of numbers; use amber/red intensity gradients for safety-only and actual incidence. Individual MM-by-Case cells have one observation and therefore use 0% or 100% gradient endpoints. For Case-token axes such as C-by-F, show pooled actual and safety percentages per cell, including intermediate colors. The workbook retains the detailed metrics.
+- Place actual group values such as `C1`, `C3`, and `C4` visibly above their grouped Case columns.
+- Update the app reference, data contract, traceability and regression coverage to match these display and interpretation rules.
+
+## 2026-12-04 — tighten heatmap layout and preserve tab selections
+
+- Give the shared on-page heatmap legend a deliberate status row and a responsive two-column incidence row, with visible 0%/100% endpoints and a short cell-text order note.
+- Reduce heatmap cell hover to the row/column values and actual/safety exceedance counts, eligible denominators and percentages; remove repeated group/split context and individual observation details.
+- Replace the long on-page heatmap captions and per-split panel count with one compact shared legend. It identifies categorical states, separate safety-only and actual-withstand 0–100% gradients, and the order of the two percentages.
+- Hide the page figures' Plotly legend and reduce their bottom margin to keep long heatmaps compact. Report-chart ZIP figures retain their existing legend and annotation layout.
+- Put split-value All/Clear controls inline before the chips; shorten group headers to values such as `S1` and add a narrow visual separator between groups.
+- Add a tab-roundtrip regression check for voltage, Cases, MM points, detailed-envelope settings and heatmap settings, including a visit to Data & references.
+
+## 2026-12-04 — compact selectors and LL heatmap default
+
+- Default IC Heatmaps to LL while keeping LG available.
+- Collapse the Cases and MM points selector panels by default under the analysis tabs, with selected/available counts visible while closed.
+- Keep the heatmap before its downloads and shorten the interpretation text so the evidence remains the focus.
+- Fix split-value chips rendered on the main page and make `run_checks.bat` return pytest's exit status.
+
+## 2026-12-03 — add IC screening heatmaps
+
+- Added **IC Heatmaps** after All envelopes and before Data & references. It reuses the existing Cases/MM selector panels and hides unrelated chart controls without changing their stored settings.
+- Screens full, individual Case × MM LG or LL `Max_all` envelopes using the shared IC formula, local changeover, strict threshold counting and explicit exclusions. Added configurable Case-name dimensions, MM/fault rows, grouping, splitting, fixed-severity heatmaps and governing-cell context. Fault-type grouping is unavailable for the 05 dataset because its source `Fault_type` values are blank.
+- Extended the existing results workbook with heatmap observations and aggregates. Added an on-demand heatmap panel ZIP with continuation images for large matrices. Existing Summary/All envelope report PNG export behavior is unchanged.
+- Cache full screening by uploaded source content and IC-screen settings; matrix axes/groups/splits reuse that cached assessment. Figures are limited to the active tab.
+- Added calculation, threshold, aggregation, UI, cache, workbook and ZIP tests. Latest full run: 87 passed, with six known OpenPyXL Data Validation warnings.
+- Updated App Reference, Architecture, Data Contract, Traceability, Validation, Performance and this changelog; refreshed Graphify after the documentation update.
+
 ## 2026-11-25 — final audit cleanups
 
 - Removed `ProjectData.loaded_at` and `ProjectData.load_seconds`; no app or test consumer used these values. Performance timings remain external audit measurements.
@@ -58,7 +112,7 @@
 
 - Show the SA limits toggle and selector only when a valid curve is mapped to the selected voltage; a valid workbook with curves for another voltage no longer gets an unreadable-workbook message.
 - Place the SA All/Clear controls in an equal-width row below their count so the full `Clear` label is visible in the sidebar.
-- Keep Cases and MM points in their own main-page tabs above the Summary / All envelopes / Data & references tabs.
+- Keep the existing Cases and MM points selector panels below the Summary / All envelopes / IC Heatmaps / Data & references view tabs.
 - Added regression checks against both a voltage without an SA curve and the actual 05 test-data workbook, which has a curve at 66 kV but not at 33 kV.
 - Audited reuse and runtime: the app already shares selection, curve aggregation, IC comparison, chart building and cache helpers. Converted detailed-curve hover metadata once per figure rather than once per curve; 05-data warm All envelopes reruns improved from a 2.235 s median to 1.863 s. Plotly trace construction remains the main Python-side cost; no chart or engineering-data reduction was made because it could change behavior.
 

@@ -33,6 +33,17 @@ MM_COLUMNS = (
     "SIWL_LL",
     "LIWL",
 )
+RUN_PEAK_COLUMNS = (
+    "Case",
+    "Run",
+    "Fault_type",
+    "MM_ID",
+    "LG_SFO_kV_peak",
+    "LG_TOV_kV_peak",
+    "LL_SFO_kV_peak",
+    "LL_TOV_kV_peak",
+)
+RUN_PEAK_VALUE_COLUMNS = RUN_PEAK_COLUMNS[4:]
 
 
 def make_issue(
@@ -163,6 +174,125 @@ def validate_envelope(frame: pd.DataFrame, name: str) -> list[dict[str, object]]
                 blocking=True,
             )
         )
+    return issues
+
+
+def validate_run_peaks(frame: pd.DataFrame, name: str) -> list[dict[str, object]]:
+    """Validate the optional compact per-run SFO/TOV source."""
+    issues: list[dict[str, object]] = []
+    missing = [column for column in RUN_PEAK_COLUMNS if column not in frame.columns]
+    if missing:
+        return [
+            make_issue(
+                "Error",
+                name,
+                "missing_run_peak_columns",
+                f"Missing required columns: {', '.join(missing)}.",
+                blocking=True,
+            )
+        ]
+    if frame.empty:
+        return [make_issue("Error", name, "empty_file", "The CSV contains no rows.", blocking=True)]
+
+    extras = [column for column in frame.columns if column not in RUN_PEAK_COLUMNS]
+    if extras:
+        issues.append(
+            make_issue(
+                "Warning",
+                name,
+                "extra_columns",
+                f"Extra columns are ignored: {', '.join(map(str, extras[:8]))}.",
+            )
+        )
+
+    for column in ("Case", "MM_ID"):
+        blank = frame[column].isna() | frame[column].astype(str).str.strip().eq("")
+        if blank.any():
+            issues.append(
+                make_issue(
+                    "Error",
+                    name,
+                    f"blank_{column.casefold()}",
+                    f"{int(blank.sum())} rows have a blank {column} identity.",
+                    blocking=True,
+                )
+            )
+
+    run_values = pd.to_numeric(frame["Run"], errors="coerce")
+    invalid_runs = run_values.isna() | ~np.isfinite(run_values.to_numpy(dtype=float, na_value=np.nan))
+    invalid_runs |= run_values.mod(1).fillna(0).ne(0)
+    if invalid_runs.any():
+        issues.append(
+            make_issue(
+                "Error",
+                name,
+                "invalid_run_number",
+                f"{int(invalid_runs.sum())} rows have a blank, non-integer or non-finite Run value.",
+                blocking=True,
+            )
+        )
+
+    values = frame.loc[:, RUN_PEAK_VALUE_COLUMNS]
+    for column in RUN_PEAK_VALUE_COLUMNS:
+        present = values[column].notna() & values[column].astype(str).str.strip().ne("")
+        numeric = pd.to_numeric(values[column], errors="coerce")
+        invalid = present & (
+            numeric.isna()
+            | ~np.isfinite(numeric.to_numpy(dtype=float, na_value=np.nan))
+            | numeric.lt(0)
+        )
+        if invalid.any():
+            issues.append(
+                make_issue(
+                    "Error",
+                    name,
+                    "invalid_peak_value",
+                    f"{int(invalid.sum())} rows have a negative, non-numeric or non-finite {column} value.",
+                    blocking=True,
+                )
+            )
+
+    duplicate_keys = frame.duplicated(["Case", "Run", "MM_ID"], keep=False)
+    if duplicate_keys.any():
+        issues.append(
+            make_issue(
+                "Error",
+                name,
+                "duplicate_run_mm",
+                f"{int(duplicate_keys.sum())} rows share a Case/Run/MM_ID key; each key must occur once.",
+                blocking=True,
+            )
+        )
+
+    metric_numeric = values.apply(pd.to_numeric, errors="coerce")
+    no_values = metric_numeric.isna().all(axis=1)
+    if no_values.any():
+        issues.append(
+            make_issue(
+                "Warning",
+                name,
+                "empty_run_peak_rows",
+                f"{int(no_values.sum())} rows have no SFO or TOV values and will not contribute to screening.",
+            )
+        )
+
+    if "Fault_type" in frame.columns:
+        fault_labels = frame["Fault_type"].astype("string").fillna("").str.strip()
+        fault_map = pd.DataFrame(
+            {"Case": frame["Case"].astype(str), "Run": frame["Run"], "Fault_type": fault_labels}
+        )
+        fault_map = fault_map.loc[fault_map["Fault_type"].ne("")]
+        conflicting = fault_map.groupby(["Case", "Run"], dropna=False)["Fault_type"].nunique()
+        conflicting = conflicting[conflicting > 1]
+        if not conflicting.empty:
+            issues.append(
+                make_issue(
+                    "Warning",
+                    name,
+                    "inconsistent_fault_mapping",
+                    f"{len(conflicting)} Case/Run pairs have conflicting Fault_type labels; those labels will be treated as unclassified.",
+                )
+            )
     return issues
 
 

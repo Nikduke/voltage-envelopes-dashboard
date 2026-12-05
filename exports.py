@@ -20,6 +20,7 @@ def export_xlsx_bytes(
     metadata: dict[str, Any],
     sa_curves: pd.DataFrame | None = None,
     sa_assignments: pd.DataFrame | None = None,
+    additional_sheets: dict[str, pd.DataFrame] | None = None,
 ) -> bytes:
     """Build selected results with provenance and supplied SA source values."""
     metadata_frame = pd.DataFrame(
@@ -36,6 +37,11 @@ def export_xlsx_bytes(
         if sa_curves is not None and sa_assignments is not None:
             sa_curves.to_excel(writer, sheet_name="SA source points", index=False)
             sa_assignments.to_excel(writer, sheet_name="SA assignments", index=False)
+        for name, frame in (additional_sheets or {}).items():
+            sheet_name = str(name)[:31]
+            if sheet_name in writer.sheets:
+                raise ValueError(f"duplicate workbook sheet name: {sheet_name}")
+            frame.to_excel(writer, sheet_name=sheet_name, index=False)
         for worksheet in writer.sheets.values():
             worksheet.freeze_panes = "A2"
             worksheet.auto_filter.ref = worksheet.dimensions

@@ -12,6 +12,7 @@ import plotly.express as px
 
 from limits import CHANGEOVER_S, ic_curve
 from sa_data import SAData
+from ic_heatmaps import ICHeatmapPanel
 
 
 CASE_COLOURS = px.colors.qualitative.Safe
@@ -253,6 +254,280 @@ def build_envelope_figure(
         uirevision=uirevision,
     )
     return _style_figure(figure, measurement, uirevision, plot_container_width, is_summary, x_range)
+
+
+def _hover_text(value: object, decimals: int | None = None) -> str:
+    if pd.isna(value):
+        return "—"
+    if decimals is not None:
+        return f"{float(value):.{decimals}f}"
+    return str(value)
+
+
+def build_ic_heatmap_figure(
+    panel: ICHeatmapPanel,
+    *,
+    voltage: float,
+    measurement: str,
+    withstand: str,
+    changeover_ms: float,
+    safety_factor: float,
+    continuation: tuple[int, int] | None = None,
+    include_context: bool = True,
+) -> go.Figure:
+    """Build the shared interactive/report figure for one IC screening panel."""
+    grid = panel.cells.sort_values(["row_index", "column_index"], kind="stable")
+    row_count, column_count = len(panel.row_labels), len(panel.column_labels)
+    denominator = grid[panel.observation_label].to_numpy(dtype=int)
+    actual_count = grid["Actual withstand exceedances"].to_numpy(dtype=int)
+    safety_count = grid["Safety-threshold exceedances"].to_numpy(dtype=int)
+    heatmap_values = grid["Heatmap value"].to_numpy(dtype=float).reshape(
+        row_count, column_count
+    )
+    x_values = list(range(column_count))
+    y_values = list(range(row_count))
+    custom = np.empty((row_count, column_count, 3), dtype=object)
+    row_indexes = grid["row_index"].to_numpy(dtype=int)
+    column_indexes = grid["column_index"].to_numpy(dtype=int)
+    for field_index, column in enumerate(("X", "Y")):
+        source = grid[column] if column in grid else pd.Series(pd.NA, index=grid.index)
+        custom[row_indexes, column_indexes, field_index] = [
+            _hover_text(value) for value in source.tolist()
+        ]
+    statuses = np.select(
+        [denominator == 0, actual_count > 0, safety_count > 0],
+        ["No eligible data", "Actual withstand exceeded", "Safety-only exceedance"],
+        default="No exceedance",
+    )
+    custom[row_indexes, column_indexes, 2] = statuses
+    max_label_length = max((len(label) for label in panel.column_labels), default=8)
+    column_width = max(80, min(190, max_label_length * 8))
+    figure_width = max(900, 240 + column_count * column_width)
+    figure_height = max(520, 310 + row_count * 48)
+    title = f"{voltage:g} kV · {withstand} · {measurement} · IC screening"
+    if panel.split_value is not None:
+        title += f" · {panel.split_by} = {panel.split_value}"
+    if continuation is not None:
+        title += f" · Part {continuation[0]} of {continuation[1]}"
+
+    figure = go.Figure(
+        go.Heatmap(
+            x=x_values,
+            y=y_values,
+            z=heatmap_values,
+            customdata=custom,
+            zmin=-1,
+            zmax=300,
+            colorscale=[
+                [0.0, "#E5E7EB"],
+                [1 / 301, "#D9EAD3"],
+                [101 / 301, "#D9EAD3"],
+                [101 / 301 + 1e-6, "#FCE8A8"],
+                [201 / 301, "#E3A622"],
+                [201 / 301 + 1e-6, "#F2B8B5"],
+                [1.0, "#C62828"],
+            ],
+            showscale=False,
+            xgap=2,
+            ygap=2,
+            hovertemplate=(
+                "<b>Column: %{customdata[0]}</b><br>"
+                "Row: %{customdata[1]}<br>"
+                "Status: %{customdata[2]}<extra></extra>"
+            ),
+        )
+    )
+    if panel.run_resolved or panel.y_axis not in (None, "MM element"):
+        cell_text = grid["Cell text"].fillna("—").to_numpy(dtype=str).reshape(
+            row_count, column_count
+        )
+        for actual_exceedance, colour in ((False, "#1F2937"), (True, "#FFFFFF")):
+            selected_cells = np.argwhere(
+                heatmap_values >= 200.0 if actual_exceedance else heatmap_values < 200.0
+            )
+            if not len(selected_cells):
+                continue
+            figure.add_trace(
+                go.Scatter(
+                    x=selected_cells[:, 1],
+                    y=selected_cells[:, 0],
+                    mode="text",
+                    text=[cell_text[row, column] for row, column in selected_cells],
+                    textposition="middle center",
+                    textfont={"size": 11, "color": colour},
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+    for label, colour in (
+        ("No exceedance", "#D9EAD3"),
+        ("Safety-only incidence (0–100%)", "#E3A622"),
+        ("Actual withstand incidence (0–100%)", "#C62828"),
+        ("No eligible data", "#E5E7EB"),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker={"symbol": "square", "size": 12, "color": colour},
+                name=label,
+                hoverinfo="skip",
+                showlegend=include_context,
+            )
+        )
+
+    group_annotations = []
+    group_gaps = []
+    group_boundaries = []
+    if panel.group_x_by and panel.column_groups:
+        start = 0
+        while start < column_count:
+            group_value = panel.column_groups[start]
+            end = start + 1
+            while end < column_count and panel.column_groups[end] == group_value:
+                end += 1
+            group_annotations.append(
+                {
+                    "x": (start + end - 1) / 2,
+                    "y": 1.015,
+                    "xref": "x",
+                    "yref": "paper",
+                    "text": str(group_value),
+                    "xanchor": "center",
+                    "yanchor": "bottom",
+                    "showarrow": False,
+                    "font": {"size": 13, "color": "#344054"},
+                }
+            )
+            if end < column_count:
+                boundary = end - 0.5
+                group_gaps.append(
+                    {
+                        "type": "rect",
+                        "xref": "x",
+                        "yref": "y",
+                        "x0": boundary - 0.06,
+                        "x1": boundary + 0.06,
+                        "y0": -0.5,
+                        "y1": row_count - 0.5,
+                        "line": {"width": 0},
+                        "fillcolor": "white",
+                        "layer": "above",
+                    }
+                )
+                group_boundaries.append(
+                    {
+                        "type": "line",
+                        "xref": "x",
+                        "yref": "y",
+                        "x0": boundary,
+                        "x1": boundary,
+                        "y0": -0.5,
+                        "y1": row_count - 0.5,
+                        "line": {"color": "#98A2B3", "width": 1, "dash": "dot"},
+                    }
+                )
+            start = end
+
+    split_text = f" · {panel.split_by} = {panel.split_value}" if panel.split_value is not None else ""
+    left_margin = min(260, max(130, max((len(label) for label in panel.row_labels), default=0) * 7))
+    context_annotations = []
+    if include_context:
+        figure_height = max(620, figure_height)
+        has_cell_percentages = panel.run_resolved or panel.y_axis not in (None, "MM element")
+        if panel.run_resolved:
+            rank_point = "0.004 s (SFO)" if withstand == "SIWL" else "0.020 s (TOV)"
+            assessment_text = (
+                f"Assessment: {voltage:g} kV · {withstand} {measurement} · fixed ranked point {rank_point} · "
+                f"safety factor {safety_factor:g}. Cell colour shows the most severe exceedance state in each cell."
+            )
+        else:
+            assessment_text = (
+                f"Assessment: {voltage:g} kV · {withstand} {measurement} · "
+                f"ranked-index changeover {changeover_ms:g} ms · safety factor {safety_factor:g}. "
+                "Cell colour shows the most severe exceedance state in each cell."
+            )
+        if has_cell_percentages:
+            denominator_label = panel.observation_label[:1].lower() + panel.observation_label[1:]
+            interpretation_text = (
+                "Cell percentages: actual withstand (top), safety threshold including actual (bottom); "
+                f"denominator: {denominator_label}. Ranked index is not elapsed time."
+            )
+        else:
+            interpretation_text = (
+                "Green = no exceedance; amber = safety-only; red = actual withstand exceeded; "
+                "grey = no eligible data. Actual takes precedence. Ranked index is not elapsed time."
+            )
+        context_annotations = [
+            {
+                "x": 0,
+                "y": -0.28,
+                "xref": "paper",
+                "yref": "paper",
+                "xanchor": "left",
+                "text": assessment_text,
+                "showarrow": False,
+                "font": {"size": 12, "color": "#344054"},
+            },
+            {
+                "x": 0,
+                "y": -0.39,
+                "xref": "paper",
+                "yref": "paper",
+                "xanchor": "left",
+                "text": interpretation_text,
+                "showarrow": False,
+                "font": {"size": 11, "color": "#667085"},
+                "width": max(300, figure_width - left_margin - 30),
+            },
+        ]
+    figure.update_layout(
+        title={"text": title, "x": 0.02, "xanchor": "left"},
+        width=figure_width,
+        height=figure_height,
+        margin={
+            "l": left_margin,
+            "r": 30,
+            "t": 145 if panel.group_x_by else 90,
+            "b": 250 if include_context else 88,
+        },
+        font={"family": "Arial, sans-serif", "size": 13, "color": "#1F2937"},
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        showlegend=include_context,
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "y": -0.16 if include_context else -0.24,
+            "yanchor": "top",
+            "title": {"text": "Cell colour"},
+        },
+        shapes=[*group_gaps, *group_boundaries],
+        annotations=[*group_annotations, *context_annotations],
+        uirevision=f"ic-heatmap|{voltage}|{withstand}|{measurement}{split_text}",
+    )
+    figure.update_xaxes(
+        tickmode="array",
+        tickvals=x_values,
+        ticktext=list(panel.column_labels),
+        tickangle=0 if column_count <= 12 and max_label_length <= 12 else -35,
+        title_text="Case" if panel.x_axis == "Case" else panel.x_axis,
+        showgrid=False,
+        zeroline=False,
+        range=[-0.5, column_count - 0.5],
+    )
+    figure.update_yaxes(
+        tickmode="array",
+        tickvals=y_values,
+        ticktext=list(panel.row_labels),
+        autorange="reversed",
+        title_text=panel.y_axis or "",
+        showgrid=False,
+        zeroline=False,
+        range=[row_count - 0.5, -0.5],
+    )
+    return figure
 
 
 def _customdata(

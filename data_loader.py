@@ -11,10 +11,18 @@ from zipfile import BadZipFile, ZipFile
 import pandas as pd
 
 from sa_data import SAData, load_sa_workbook, validate_sa_compatibility
-from validation import make_issue, validate_cross_sources, validate_envelope, validate_mm_blocks
+from validation import (
+    make_issue,
+    validate_cross_sources,
+    validate_envelope,
+    validate_mm_blocks,
+    RUN_PEAK_COLUMNS,
+    RUN_PEAK_VALUE_COLUMNS,
+    validate_run_peaks,
+)
 
 
-SOURCE_ROLES = ("lg", "ll", "mm", "sa")
+SOURCE_ROLES = ("lg", "ll", "mm", "sa", "run_peaks")
 SKIP_ARCHIVE_DIRS = {".git", ".venv", "__pycache__", "__macosx", "graphify-out", "templates", "tests", "docs", "exports", "uploads", "output"}
 
 
@@ -51,6 +59,7 @@ class SourceCandidate:
 class ProjectData:
     lg: pd.DataFrame | None = None
     ll: pd.DataFrame | None = None
+    run_peaks: pd.DataFrame | None = None
     mm_blocks: pd.DataFrame | None = None
     input_meta: dict[str, object] = field(default_factory=dict)
     sa: SAData | None = None
@@ -61,6 +70,8 @@ class ProjectData:
 
 def classify_filename(filename: str) -> str | None:
     name = Path(filename).name.casefold()
+    if name == "runenvelopepeaks.csv.gz":
+        return "run_peaks"
     stem = Path(name).stem
     suffix = Path(name).suffix.casefold()
     if suffix == ".csv":
@@ -134,9 +145,10 @@ def source_signature(selected: dict[str, SourceCandidate | None]) -> str:
 
 
 def _read_csv(candidate: SourceCandidate) -> pd.DataFrame:
+    compression = "gzip" if candidate.filename.casefold().endswith(".gz") else "infer"
     if candidate.path is not None:
-        return pd.read_csv(candidate.path)
-    return pd.read_csv(BytesIO(candidate.data or b""))
+        return pd.read_csv(candidate.path, compression=compression)
+    return pd.read_csv(BytesIO(candidate.data or b""), compression=compression)
 
 
 def _excel_file(candidate: SourceCandidate) -> pd.ExcelFile:
@@ -207,6 +219,54 @@ def load_project_data(selected: dict[str, SourceCandidate | None]) -> ProjectDat
             data.issues.extend(validate_mm_blocks(data.mm_blocks))
         except Exception as exc:
             data.issues.append(make_issue("Error", "MM workbook", "read_error", f"Could not read {mm_candidate.filename}: {exc}"))
+
+    peaks_candidate = selected.get("run_peaks")
+    if peaks_candidate is not None:
+        try:
+            frame = _read_csv(peaks_candidate)
+            duplicate_rows = int(frame.duplicated().sum())
+            if duplicate_rows:
+                frame = frame.drop_duplicates(keep="first").reset_index(drop=True)
+                data.issues.append(
+                    make_issue(
+                        "Warning",
+                        "Run envelope peaks",
+                        "exact_duplicate_rows_removed",
+                        f"{duplicate_rows:,} exact duplicate rows were removed; retained values are unchanged.",
+                    )
+                )
+            peak_issues = validate_run_peaks(frame, "Run envelope peaks")
+            data.issues.extend(peak_issues)
+            if not any(bool(issue.get("Blocking")) for issue in peak_issues):
+                frame = frame.loc[:, RUN_PEAK_COLUMNS].copy()
+                frame["Case"] = frame["Case"].astype("string").str.strip()
+                frame["MM_ID"] = frame["MM_ID"].astype("string").str.strip()
+                frame["Fault_type"] = frame["Fault_type"].astype("string").str.strip()
+                frame["Fault_type"] = frame["Fault_type"].replace("", pd.NA)
+                frame["Run"] = pd.to_numeric(frame["Run"], errors="coerce").astype("Int64")
+                for column in RUN_PEAK_VALUE_COLUMNS:
+                    frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+                fault_map = frame.dropna(subset=["Fault_type"])
+                conflicting = (
+                    fault_map.groupby(["Case", "Run"], dropna=False)["Fault_type"]
+                    .nunique()
+                )
+                conflicting_keys = set(conflicting[conflicting > 1].index.tolist())
+                if conflicting_keys:
+                    conflict_mask = pd.MultiIndex.from_frame(frame[["Case", "Run"]]).isin(conflicting_keys)
+                    frame.loc[conflict_mask, "Fault_type"] = pd.NA
+                data.run_peaks = frame
+        except Exception as exc:
+            data.issues.append(
+                make_issue(
+                    "Error",
+                    "Run envelope peaks",
+                    "read_error",
+                    f"Could not read {peaks_candidate.filename}: {exc}",
+                    blocking=True,
+                )
+            )
 
     sa_candidate = selected.get("sa")
     if sa_candidate is not None:
