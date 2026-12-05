@@ -14,7 +14,9 @@ Use the project `.venv` and pinned `requirements.txt`. Double-click `run_app.bat
 
 ## Deploy to Streamlit Community Cloud
 
-Deploy `app.py` from the public GitHub repository's `master` branch. Choose Python 3.12 to match the local environment. `requirements.txt` installs the pinned Python packages, and `packages.txt` installs Chromium for report PNG exports. The public app has no runtime secrets; users upload their own project files in the sidebar.
+Deploy `app.py` from the public GitHub repository's `main` branch. The existing hosted app is [voltage-envelopes-dashboard.streamlit.app](https://voltage-envelopes-dashboard.streamlit.app/). Choose Python 3.12 to match the local environment. `requirements.txt` installs the pinned Python packages, and `packages.txt` installs Chromium for report PNG exports. The public app has no runtime secrets; users upload their own project files in the sidebar.
+
+If Community Cloud reports an `ImportError` for a helper imported from another project file, use **Manage app** to confirm the repository, `main` branch, and `app.py` entrypoint, then reboot that existing app. Reload the hosted URL and check that the upload interface and four dashboard tabs appear. If the error remains, capture the full traceback and deployed commit before changing code. Do not create a second deployment to work around a stale app process.
 
 ## Load project inputs
 
