@@ -1,5 +1,12 @@
 # Changelog and deferred work
 
+## 2026-12-05 — make IC Heatmap hovers concise and traceable
+
+- Show actual-limit and inclusive safety-threshold exceedance counts as fractions of eligible observations.
+- For a violating cell, show only the existing same-cell observation with the highest voltage/actual-withstand ratio and compare it to the actual SIWL/SDPF limit or, for safety-only cells, the matching safety threshold. Use named Case/MM/Run/Fault dimensions, retain nonredundant token/group/split scope, and show a recorded fault/run pair together once. Keep `Unclassified` visible without inventing fault detail; show positive excesses below 0.05 kV as `<0.1 kV`.
+- Keep zero-cell identity and zero counts, no-data identity, displayed cell values, screening, colours, workbook output and Summary/All envelopes hover behavior unchanged.
+- Add synthetic Streamlit AppTest/unit coverage for merged and run-resolved source modes, pooled token, MM, Fault and Run axes, fault availability, zero/no-data cells, small positive excesses and grouped-case ratio selection.
+
 ## 2026-12-05 — final run-resolved heatmap audit
 
 - Corrected the run-mode legend denominator to “eligible run/MM observations”; legacy Case-token percentages retain “eligible Case × MM envelopes.” The same distinction is present in heatmap chart-export annotations and workbook metadata.

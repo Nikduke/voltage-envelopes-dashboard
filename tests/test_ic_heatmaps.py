@@ -393,7 +393,7 @@ def test_percentages_aggregate_counts_and_zero_no_data_cells_are_distinct():
         changeover_ms=20,
         safety_factor=SAFETY_FACTOR,
     )
-    assert list(no_data_figure.data[0].customdata[0][0][2:]) == ["No eligible data"]
+    assert no_data_figure.data[0].customdata[0][0][0].endswith("<br>No eligible data")
 
 
 def test_case_dimension_group_split_and_compact_labels_are_deterministic():
@@ -454,12 +454,8 @@ def test_heatmap_plot_uses_incidence_scale_without_numbers_or_governing_outline(
         safety_factor=SAFETY_FACTOR,
     )
     assert figure.data[0].type == "heatmap"
-    assert figure.data[0].customdata.shape[-1] == 3
-    assert figure.data[0].hovertemplate == (
-        "<b>Column: %{customdata[0]}</b><br>"
-        "Row: %{customdata[1]}<br>"
-        "Status: %{customdata[2]}<extra></extra>"
-    )
+    assert figure.data[0].customdata.shape[-1] == 1
+    assert figure.data[0].hovertemplate == "%{customdata[0]}<extra></extra>"
     assert figure.data[0].text is None
     assert figure.data[0].texttemplate is None
     assert len(figure.layout.shapes) == 0
@@ -487,14 +483,186 @@ def test_heatmap_plot_uses_incidence_scale_without_numbers_or_governing_outline(
     assert max(max(row) for row in figure.data[0].z) == pytest.approx(300.0)
     assert max(max(row) for row in page_figure.data[0].z) == pytest.approx(300.0)
     assert page_figure.layout.xaxis.tickangle == 0
-    assert "Safety threshold" not in figure.data[0].hovertemplate
-    assert "Actual withstand" not in figure.data[0].hovertemplate
     assert figure.data[0].showscale is False
     assert len(figure.layout.shapes) == 0
     assert figure.data[0].zmin == -1
     assert figure.data[0].zmax == 300
     assert list(figure.data[0].z[0]) == [300.0, 0.0]
     assert len(figure.data[0].colorscale) > 4
+
+
+def test_heatmap_hover_omits_unavailable_run_and_fault_and_names_siwl_limit():
+    screening = _screened(
+        [("C1", "MM_A", 0.004, 260.0, None, None)],
+        withstand="SIWL",
+    )
+    panel = _aggregate(screening)[0]
+    figure = build_ic_heatmap_figure(
+        panel,
+        voltage=66,
+        measurement="LG",
+        withstand="SIWL",
+        changeover_ms=20,
+        safety_factor=SAFETY_FACTOR,
+        include_context=False,
+    )
+
+    tooltip = figure.data[0].customdata[0][0][0]
+    assert "Actual limit: 1/1 · Safety threshold: 1/1" in tooltip
+    assert "Worst: Case C1 · MM_A" in tooltip
+    assert "260 kV peak · 10 kV above the SIWL limit (250 kV peak)" in tooltip
+    assert not any(value in tooltip for value in ("Column:", "Row:", "Fault:", "Run", "rank"))
+
+
+def test_pooled_token_hover_keeps_case_scope_and_uses_actual_axis_labels():
+    cases = ["C1_F01", "C1_F02", "C3_F01"]
+    dimensions, names, positions, _ = case_name_dimensions(cases)
+    c_dimension = next(name for name in names if name.casefold() == "c")
+    screening = _screened(
+        [(case, mm_id, 0.020, 260.0, 1, "AG") for case in cases for mm_id in ("MM_A", "MM_B")],
+        mm_blocks=pd.concat([_limits("MM_A"), _limits("MM_B")], ignore_index=True),
+    )
+    panel = _aggregate(
+        screening,
+        dimensions=dimensions,
+        y_axis=c_dimension,
+        x_axis=next(name for name in names if name.casefold() == "f"),
+        group_x_by=None,
+        dimension_positions=positions,
+    )[0]
+    row_index = panel.row_labels.index("C1")
+    column_index = panel.column_labels.index("F01")
+    assert panel.cells.loc[
+        panel.cells["row_index"].eq(row_index) & panel.cells["column_index"].eq(column_index),
+        "Eligible Case × MM envelopes",
+    ].iloc[0] == 2
+    figure = build_ic_heatmap_figure(
+        panel,
+        voltage=66,
+        measurement="LG",
+        withstand="SDPF",
+        changeover_ms=20,
+        safety_factor=SAFETY_FACTOR,
+        include_context=False,
+    )
+
+    tooltip = figure.data[0].customdata[row_index][column_index][0]
+    assert "Case token C: C1" in tooltip
+    assert "Case token F: F01" in tooltip
+    assert "Worst: Case C1_F01 · MM_A · Fault: AG (Run 1)" in tooltip
+    assert "Row:" not in tooltip and "Column:" not in tooltip
+
+
+def test_pooled_fault_and_run_axes_keep_recorded_fault_run_pair_once():
+    source = _run_peak_source().copy()
+    source["Run"] = source["Run"].map({1: 4, 2: 5, 3: 6})
+    screening = screen_run_peak_data(
+        source,
+        pd.concat([_limits("MM_A"), _limits("MM_B")], ignore_index=True),
+        "LG",
+        "SDPF",
+    )
+    dimensions, names, positions, _ = case_name_dimensions(["C1_F01", "C2_F01"])
+    c_dimension = next(name for name in names if name.casefold() == "c")
+
+    for y_axis, row_label, denominator in (
+        ("Recorded fault type", "AG", 4),
+        ("Run", "4", 2),
+    ):
+        panel = _aggregate(
+            screening,
+            dimensions=dimensions,
+            y_axis=y_axis,
+            x_axis="Case",
+            group_x_by=c_dimension,
+            dimension_positions=positions,
+            run_axes=("Run", "Recorded fault type"),
+            observation_label="Eligible run/MM observations",
+            run_resolved=True,
+        )[0]
+        row_index = panel.row_labels.index(row_label)
+        figure = build_ic_heatmap_figure(
+            panel,
+            voltage=66,
+            measurement="LG",
+            withstand="SDPF",
+            changeover_ms=20,
+            safety_factor=SAFETY_FACTOR,
+            include_context=False,
+        )
+
+        tooltip = figure.data[0].customdata[row_index][0][0]
+        assert f"Actual limit: {2 if y_axis == 'Recorded fault type' else 1}/{denominator}" in tooltip
+        assert "Group C: C1" in tooltip
+        assert "Worst: Case C1_F01 · MM_A · Fault: AG (Run 4)" in tooltip
+        assert tooltip.count("Fault: AG (Run 4)") == 1
+        assert "Fault type:" not in tooltip and "Run:" not in tooltip
+        assert "Row:" not in tooltip and "Column:" not in tooltip
+
+
+def test_unclassified_fault_axis_stays_visible_without_inventing_fault_detail():
+    source = _run_peak_source().drop(columns="Fault_type")
+    screening = screen_run_peak_data(source, _limits(), "LG", "SDPF")
+    panel = _aggregate(
+        screening,
+        y_axis="Recorded fault type",
+        run_axes=("Run", "Recorded fault type"),
+        observation_label="Eligible run/MM observations",
+        run_resolved=True,
+    )[0]
+    row_index = panel.row_labels.index("Unclassified")
+    figure = build_ic_heatmap_figure(
+        panel,
+        voltage=66,
+        measurement="LG",
+        withstand="SDPF",
+        changeover_ms=20,
+        safety_factor=SAFETY_FACTOR,
+        include_context=False,
+    )
+
+    tooltip = figure.data[0].customdata[row_index][0][0]
+    assert "Fault type: Unclassified" in tooltip
+    assert "Worst: Case C1_F01 · MM_A · Run 1" in tooltip
+    assert "Fault: Unclassified" not in tooltip
+
+
+def test_small_positive_limit_excess_is_not_rounded_to_zero():
+    limits = _limits(sdpf_lg=100.0 / np.sqrt(2))
+    source = pd.DataFrame(
+        [
+            {
+                "Case": "C1_F01",
+                "Run": 4,
+                "Fault_type": "AG",
+                "MM_ID": "MM_A",
+                "LG_SFO_kV_peak": 80.0,
+                "LG_TOV_kV_peak": 100.001,
+                "LL_SFO_kV_peak": 80.0,
+                "LL_TOV_kV_peak": 80.0,
+            }
+        ]
+    )
+    screening = screen_run_peak_data(source, limits, "LG", "SDPF")
+    panel = _aggregate(
+        screening,
+        run_axes=("Run", "Recorded fault type"),
+        observation_label="Eligible run/MM observations",
+        run_resolved=True,
+    )[0]
+    figure = build_ic_heatmap_figure(
+        panel,
+        voltage=66,
+        measurement="LG",
+        withstand="SDPF",
+        changeover_ms=20,
+        safety_factor=SAFETY_FACTOR,
+        include_context=False,
+    )
+
+    tooltip = figure.data[0].customdata[0][0][0]
+    assert "100 kV peak · &lt;0.1 kV above the SDPF limit (100 kV peak)" in tooltip
+    assert "0 kV above" not in tooltip
 
 
 def test_grouped_heatmap_shows_c_values_above_columns_and_a_spacer_between_groups():

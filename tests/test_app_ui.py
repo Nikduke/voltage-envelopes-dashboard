@@ -89,6 +89,94 @@ def _project_zip_for_cases(cases: list[str]) -> bytes:
     return _project_zip(files)
 
 
+def _heatmap_tooltip_project_files(
+    *, run_resolved: bool, fault_mapping: bool = False
+) -> dict[str, bytes]:
+    case_peaks = {
+        "C1_F01": {"MM_A": 130.0, "MM_B": 175.0, "MM_C": 50.0},
+        "C1_F02": {"MM_A": 95.0, "MM_B": 50.0, "MM_C": 50.0},
+        "C2_F01": {"MM_A": 50.0, "MM_B": 50.0, "MM_C": 50.0},
+        "C3_F01": {"MM_EMPTY": 50.0},
+    }
+    limit_peaks = {"MM_A": 100.0, "MM_B": 200.0, "MM_C": 300.0, "MM_EMPTY": None}
+    mm_blocks = pd.DataFrame(
+        [
+            {
+                "Group": mm_id,
+                "Un": 66.0,
+                "Um": 72.6,
+                "SDPF_LG": peak / np.sqrt(2) if peak is not None else np.nan,
+                "SDPF_LL": peak / np.sqrt(2) if peak is not None else np.nan,
+                "SIWL_LG": 250.0,
+                "SIWL_LL": 250.0,
+                "LIWL": 350.0,
+            }
+            for mm_id, peak in limit_peaks.items()
+        ]
+    )
+    workbook = BytesIO()
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        mm_blocks.to_excel(writer, sheet_name="MM_blocks", index=False)
+
+    envelope_rows = []
+    peak_rows = []
+    for case, values_by_mm in case_peaks.items():
+        for mm_id, peak in values_by_mm.items():
+            for index, voltage in ((0.0, 40.0), (0.02, peak), (0.04, 30.0)):
+                envelope_rows.append(
+                    {
+                        "Time (s)": index,
+                        "Max_A": voltage,
+                        "Max_B": voltage - 2.0,
+                        "Max_C": voltage - 4.0,
+                        "MM_name_A": mm_id,
+                        "MM_name_B": mm_id,
+                        "MM_name_C": mm_id,
+                        "Max_all": voltage,
+                        "Case": case,
+                        "Run": 1,
+                        "Fault_type": "",
+                        "MM_name_all": mm_id,
+                    }
+                )
+            if run_resolved:
+                for run in (1, 2, 3):
+                    run_peak = peak if run == 1 else 50.0
+                    peak_rows.append(
+                        {
+                            "Case": case,
+                            "Run": run,
+                            "Fault_type": (
+                                "AG"
+                                if fault_mapping and case == "C1_F01" and run == 1
+                                else ""
+                            ),
+                            "MM_ID": mm_id,
+                            "LG_SFO_kV_peak": run_peak,
+                            "LG_TOV_kV_peak": run_peak,
+                            "LL_SFO_kV_peak": run_peak,
+                            "LL_TOV_kV_peak": run_peak,
+                        }
+                    )
+
+    envelope_csv = pd.DataFrame(envelope_rows).to_csv(index=False).encode("utf-8")
+    files = {
+        "LGp.csv": envelope_csv,
+        "LLp.csv": envelope_csv,
+        "Input_Data_PSCAD_Python_v11.xlsx": workbook.getvalue(),
+    }
+    if run_resolved:
+        peak_csv = pd.DataFrame(peak_rows).to_csv(index=False).encode("utf-8")
+        files["RunEnvelopePeaks.csv.gz"] = gzip.compress(peak_csv)
+    return files
+
+
+def _app_heatmap_tooltips(at: AppTest) -> list[list[str]]:
+    figure = json.loads(at.get("plotly_chart")[0].proto.spec)
+    heatmap = next(trace for trace in figure["data"] if trace.get("type") == "heatmap")
+    return [[cell[0] for cell in row] for row in heatmap["customdata"]]
+
+
 def _run_app_with_uploads(files: list[tuple[str, bytes, str]], timeout: float = 3) -> AppTest:
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     at = AppTest.from_file(str(app_path)).run(timeout=timeout)
@@ -594,6 +682,67 @@ def test_run_peak_fault_axis_is_hidden_without_fault_mapping():
     assert "Run" in y_axis.options
     assert "Fault type" not in y_axis.options
     assert any("no fault mapping" in item.value for item in at.caption)
+
+
+def test_ic_heatmap_hover_counts_and_governing_observation_in_both_source_modes():
+    for run_resolved, fault_mapping in ((False, False), (True, False), (True, True)):
+        files = _heatmap_tooltip_project_files(
+            run_resolved=run_resolved,
+            fault_mapping=fault_mapping,
+        )
+        at = _run_app_with_uploads(
+            [("hover-fixture.zip", _project_zip(files), "application/zip")],
+            timeout=30,
+        )
+        at.session_state["primary_tabs"] = "IC Heatmaps"
+        at.run(timeout=30)
+        at.session_state["ic_heatmap_measurement"] = "LG"
+        at.session_state["ic_heatmap_y_axis"] = "MM element" if run_resolved else "C"
+        at.session_state["ic_heatmap_x_axis"] = "F"
+        at.run(timeout=30)
+
+        assert not at.exception
+        assert len(at.get("plotly_chart")) == 1
+        tooltips = _app_heatmap_tooltips(at)
+        actual = tooltips[0][0]
+        safety_only = tooltips[0][1]
+        zero = tooltips[1][0] if not run_resolved else tooltips[2][0]
+        no_data = tooltips[2][0] if not run_resolved else tooltips[3][0]
+
+        expected_actual_count = "1/6 · Safety threshold: 1/6" if run_resolved else "1/3 · Safety threshold: 2/3"
+        assert f"Actual limit: {expected_actual_count}" in actual
+        expected_worst = (
+            "Worst: Case C1_F01 · MM_A · Fault: AG (Run 1)"
+            if fault_mapping
+            else "Worst: Case C1_F01 · MM_A · Run 1"
+        )
+        assert expected_worst in actual
+        assert "130 kV peak · 30 kV above the SDPF limit (100 kV peak)" in actual
+        assert "175 kV peak" not in actual
+        assert "Column:" not in actual and "Row:" not in actual
+        assert "Case token F: F01" in actual
+        if not fault_mapping:
+            assert "Fault:" not in actual
+        else:
+            assert actual.count("Fault: AG (Run 1)") == 1
+        if run_resolved:
+            assert "MM element: MM_A" not in actual
+            assert actual.count("MM_A") == 1
+        else:
+            assert "Case token C: C1" in actual
+
+        assert "Actual limit: 0/3 · Safety threshold: 1/3" in safety_only
+        assert "Worst: Case C1_F02 · MM_A · Run 1" in safety_only
+        assert "95 kV peak · 8 kV above the SDPF safety threshold (87 kV peak)" in safety_only
+        assert "Column:" not in safety_only and "Row:" not in safety_only
+        assert "Fault:" not in safety_only
+
+        zero_denominator = 6 if run_resolved else 3
+        assert "Case token F: F01" in zero
+        assert f"Actual limit: 0/{zero_denominator} · Safety threshold: 0/{zero_denominator}" in zero
+        assert "Worst:" not in zero
+        assert "Case token F: F01" in no_data and "No eligible data" in no_data
+        assert "Actual limit:" not in no_data and "Safety threshold:" not in no_data
 
 
 def test_missing_run_peak_case_mm_pair_is_not_counted_as_a_run_observation():

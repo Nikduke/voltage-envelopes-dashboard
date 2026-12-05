@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from hashlib import sha256
+from html import escape
 
 import numpy as np
 import pandas as pd
@@ -264,6 +265,131 @@ def _hover_text(value: object, decimals: int | None = None) -> str:
     return str(value)
 
 
+def _heatmap_hover_value(value: object) -> str | None:
+    if value is None or pd.isna(value):
+        return None
+    return escape(str(value), quote=False)
+
+
+def _heatmap_hover_number(value: object) -> str:
+    number = float(value)
+    return f"{number:.1f}".rstrip("0").rstrip(".")
+
+
+def _heatmap_axis_identity(
+    panel: ICHeatmapPanel, cell: dict[str, object]
+) -> list[tuple[str, object, str | None]]:
+    if panel.x_axis == "Case":
+        axes = [("Case", cell.get("X"), "Case")]
+    else:
+        axes = [(f"Case token {panel.x_axis}", cell.get("X"), None)]
+    if panel.y_axis is not None:
+        if panel.y_axis == "MM element":
+            axes.append(("MM element", cell.get("Y"), "MM_ID"))
+        elif panel.y_axis == "Recorded fault type":
+            axes.append(("Fault type", cell.get("Y"), "Recorded fault type"))
+        elif panel.y_axis == "Run":
+            axes.append(("Run", cell.get("Y"), "Run"))
+        else:
+            axes.append((f"Case token {panel.y_axis}", cell.get("Y"), None))
+    if panel.group_x_by:
+        axes.append((f"Group {panel.group_x_by}", cell.get("Group X"), None))
+    if panel.split_by and panel.split_value is not None:
+        axes.append((f"Split {panel.split_by}", panel.split_value, None))
+    return axes
+
+
+def _heatmap_cell_identity(
+    panel: ICHeatmapPanel,
+    cell: dict[str, object],
+    *,
+    breached: bool,
+) -> list[str]:
+    lines = []
+    for label, raw_value, record_field in _heatmap_axis_identity(panel, cell):
+        value = _heatmap_hover_value(raw_value)
+        if value is None:
+            continue
+        if record_field:
+            exact_record_identity = _heatmap_hover_value(cell.get(record_field)) == value
+            if record_field == "Recorded fault type" and value.casefold() == "unclassified":
+                exact_record_identity = False
+        else:
+            exact_record_identity = False
+        if breached and exact_record_identity:
+            continue
+        lines.append(f"{escape(label, quote=False)}: {value}")
+    return lines
+
+
+def _heatmap_excess_number(value: float) -> str:
+    if 0 < value < 0.05:
+        return "&lt;0.1"
+    return _heatmap_hover_number(value)
+
+
+def _heatmap_cell_hover(
+    panel: ICHeatmapPanel,
+    cell: dict[str, object],
+    *,
+    denominator: int,
+    actual_count: int,
+    safety_count: int,
+    withstand: str,
+) -> str:
+    breached = actual_count > 0 or safety_count > 0
+    identity = _heatmap_cell_identity(
+        panel,
+        cell,
+        breached=breached,
+    )
+    if denominator == 0:
+        return "<br>".join([*identity, "No eligible data"])
+
+    lines = identity
+
+    lines.append(
+        f"Actual limit: {actual_count}/{denominator} · "
+        f"Safety threshold: {safety_count}/{denominator}"
+    )
+    if not breached:
+        return "<br>".join(lines)
+
+    case = _heatmap_hover_value(cell.get("Case"))
+    mm_id = _heatmap_hover_value(cell.get("MM_ID"))
+    worst = []
+    if case is not None:
+        worst.append(f"Case {case}")
+    if mm_id is not None:
+        worst.append(mm_id)
+    fault = _heatmap_hover_value(cell.get("Recorded fault type"))
+    run = _heatmap_hover_value(cell.get("Run"))
+    recorded_fault = fault is not None and fault.casefold() != "unclassified"
+    if recorded_fault and run is not None:
+        worst.append(f"Fault: {fault} (Run {run})")
+    elif recorded_fault:
+        worst.append(f"Fault: {fault}")
+    elif run is not None:
+        worst.append(f"Run {run}")
+    if worst:
+        lines.append("Worst: " + " · ".join(worst))
+
+    voltage = float(cell["Envelope voltage (kV peak)"])
+    if actual_count:
+        limit = float(cell["Withstand reference (kV peak)"])
+        limit_name = f"{withstand} limit"
+    else:
+        limit = float(cell["Safety threshold (kV peak)"])
+        limit_name = f"{withstand} safety threshold"
+    excess = voltage - limit
+    lines.append(
+        f"{_heatmap_hover_number(voltage)} kV peak · "
+        f"{_heatmap_excess_number(excess)} kV above the {limit_name} "
+        f"({_heatmap_hover_number(limit)} kV peak)"
+    )
+    return "<br>".join(lines)
+
+
 def build_ic_heatmap_figure(
     panel: ICHeatmapPanel,
     *,
@@ -286,20 +412,30 @@ def build_ic_heatmap_figure(
     )
     x_values = list(range(column_count))
     y_values = list(range(row_count))
-    custom = np.empty((row_count, column_count, 3), dtype=object)
+    custom = np.empty((row_count, column_count, 1), dtype=object)
     row_indexes = grid["row_index"].to_numpy(dtype=int)
     column_indexes = grid["column_index"].to_numpy(dtype=int)
-    for field_index, column in enumerate(("X", "Y")):
-        source = grid[column] if column in grid else pd.Series(pd.NA, index=grid.index)
-        custom[row_indexes, column_indexes, field_index] = [
-            _hover_text(value) for value in source.tolist()
-        ]
-    statuses = np.select(
-        [denominator == 0, actual_count > 0, safety_count > 0],
-        ["No eligible data", "Actual withstand exceeded", "Safety-only exceedance"],
-        default="No exceedance",
+    hover_columns = (
+        "X", "Y", "Group X", "Case", "MM_ID", "Run", "Recorded fault type",
+        "Envelope voltage (kV peak)", "Withstand reference (kV peak)",
+        "Safety threshold (kV peak)",
     )
-    custom[row_indexes, column_indexes, 2] = statuses
+    for position, (values, eligible_count, actual_exceedances, safety_exceedances) in enumerate(
+        zip(
+            grid.reindex(columns=hover_columns).itertuples(index=False, name=None),
+            denominator,
+            actual_count,
+            safety_count,
+        )
+    ):
+        custom[row_indexes[position], column_indexes[position], 0] = _heatmap_cell_hover(
+            panel,
+            dict(zip(hover_columns, values)),
+            denominator=int(eligible_count),
+            actual_count=int(actual_exceedances),
+            safety_count=int(safety_exceedances),
+            withstand=withstand,
+        )
     max_label_length = max((len(label) for label in panel.column_labels), default=8)
     column_width = max(80, min(190, max_label_length * 8))
     figure_width = max(900, 240 + column_count * column_width)
@@ -330,11 +466,7 @@ def build_ic_heatmap_figure(
             showscale=False,
             xgap=2,
             ygap=2,
-            hovertemplate=(
-                "<b>Column: %{customdata[0]}</b><br>"
-                "Row: %{customdata[1]}<br>"
-                "Status: %{customdata[2]}<extra></extra>"
-            ),
+            hovertemplate="%{customdata[0]}<extra></extra>",
         )
     )
     if panel.run_resolved or panel.y_axis not in (None, "MM element"):
