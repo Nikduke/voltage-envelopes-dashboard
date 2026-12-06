@@ -1157,14 +1157,23 @@ def test_heatmap_zip_contains_only_displayed_panels_and_splits_large_matrices(mo
         voltage=66,
         measurement="LG",
         withstand="SDPF",
+        provenance_note=(
+            "Export provenance unverified.\n"
+            "Run-peaks check: Envelope peaks match (4/4 representative points)."
+        ),
     )
     with ZipFile(BytesIO(output)) as archive:
         names = archive.namelist()
-        assert len(names) > 1
-        assert len(names) == len(rendered_figures) == len(rendered_scales)
-        assert rendered_scales == [PNG_EXPORT_SCALE] * len(names)
-        assert all(name.startswith(f"66kV_SDPF_LG_{s_dimension}_S1_part_") for name in names)
-        for index, name in enumerate(names):
+        image_names = [name for name in names if name.endswith(".png")]
+        assert len(image_names) > 1
+        assert len(image_names) == len(rendered_figures) == len(rendered_scales)
+        assert archive.read("ExportProvenance.txt").decode("utf-8") == (
+            "Export provenance unverified.\n"
+            "Run-peaks check: Envelope peaks match (4/4 representative points).\n"
+        )
+        assert rendered_scales == [PNG_EXPORT_SCALE] * len(image_names)
+        assert all(name.startswith(f"66kV_SDPF_LG_{s_dimension}_S1_part_") for name in image_names)
+        for index, name in enumerate(image_names):
             with Image.open(BytesIO(archive.read(name))) as exported:
                 figure = rendered_figures[index]
                 assert exported.size == (

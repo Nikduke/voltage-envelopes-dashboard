@@ -23,7 +23,7 @@ from analysis import (
     summary_envelope,
 )
 from chart_exports import export_ic_heatmap_charts_zip, export_report_charts_zip
-from data_loader import ProjectData, SourceCandidate, discover_sources, load_project_data, source_signature
+from data_loader import SOURCE_ROLES, ProjectData, SourceCandidate, discover_sources, load_project_data, source_signature
 from exports import export_xlsx_bytes
 from ic_heatmaps import (
     HEATMAP_COLOR_ACTUAL_HIGH,
@@ -212,8 +212,12 @@ def _apply_chip_click(key: str, component_key: str, options: list[str]) -> None:
 
 
 @st.cache_data(max_entries=3, show_spinner=False)
-def cached_project_load(_selected: dict[str, SourceCandidate | None], signature: str) -> ProjectData:
-    return load_project_data(_selected)
+def cached_project_load(
+    _selected: dict[str, SourceCandidate | None],
+    signature: str,
+    manifest_candidate_count: int,
+) -> ProjectData:
+    return load_project_data(_selected, manifest_candidate_count)
 
 
 @st.cache_data(max_entries=3, show_spinner=False)
@@ -287,9 +291,9 @@ def cached_reference_display_data(
         [
             {
                 "Input": label,
-                "File": project.source_names.get(role, "Not selected"),
+                "File": _source_file_label(project, role),
                 "Origin": project.source_origins.get(role, "—"),
-                "Status": "Loaded" if project.source_names.get(role) else ("Optional" if role in {"sa", "run_peaks"} else "Required"),
+                "Status": _source_status(project, role),
             }
             for role, label in (
                 ("lg", "LG results"),
@@ -297,6 +301,7 @@ def cached_reference_display_data(
                 ("mm", "MM_blocks workbook"),
                 ("sa", "SA reference"),
                 ("run_peaks", "Run-resolved envelope peaks"),
+                ("manifest", "Envelope export manifest"),
             )
         ]
     )
@@ -332,6 +337,47 @@ def cached_reference_display_data(
         )
     issues = validation_frame(project.issues)
     return source_rows, derived_frame, sa_point_counts, issues
+
+
+def _source_status(project: ProjectData, role: str) -> str:
+    if role == "manifest":
+        if project.export_provenance_status == "verified":
+            return "Verified"
+        if project.export_provenance_status == "invalid":
+            return "Invalid — see validation"
+        if project.export_provenance_status == "partial":
+            return "LG/LL verified; run peaks unverified"
+        return "Not supplied"
+    if role == "run_peaks":
+        if project.run_peaks_rejected_by_manifest:
+            return "Rejected — manifest not verified"
+        if project.peak_match_result and project.peak_match_result.status not in {
+            "matched", "manifest_verified", "not_supplied"
+        }:
+            return "Rejected — peak check failed"
+        if project.run_peaks_accepted and project.peak_match_result:
+            if project.peak_match_result.status == "manifest_verified":
+                return "Loaded — manifest verified"
+            return "Loaded — representative peaks match"
+    if project.source_names.get(role):
+        if role == "run_peaks":
+            return "Loaded — provenance unverified"
+        return "Loaded"
+    return "Optional" if role in {"sa", "run_peaks", "manifest"} else "Required"
+
+
+def _export_provenance_summary(project: ProjectData) -> tuple[str, str]:
+    if project.export_provenance_status == "verified":
+        return "Export manifest verified", project.export_provenance_message
+    if project.export_provenance_status == "invalid":
+        return "Export provenance unverified", project.export_provenance_message
+    return "Export provenance unverified", project.export_provenance_message
+
+
+def _source_file_label(project: ProjectData, role: str) -> str:
+    if role == "manifest" and project.export_manifest_candidate_count > 1:
+        return f"EnvelopeExportManifest.json ({project.export_manifest_candidate_count} candidates)"
+    return project.source_names.get(role, "Not selected")
 
 
 @st.cache_data(max_entries=3, show_spinner=False)
@@ -485,7 +531,15 @@ def _source_selector(role: str, label: str, candidates: list[SourceCandidate]) -
         return None
     if len(candidates) == 1:
         return candidates[0]
-    labels = [candidate.label for candidate in candidates]
+    base_labels = [candidate.label for candidate in candidates]
+    label_counts = {candidate_label: base_labels.count(candidate_label) for candidate_label in set(base_labels)}
+    label_occurrences: dict[str, int] = {}
+    labels: list[str] = []
+    for candidate_label in base_labels:
+        label_occurrences[candidate_label] = label_occurrences.get(candidate_label, 0) + 1
+        if label_counts[candidate_label] > 1:
+            candidate_label = f"{candidate_label} · candidate {label_occurrences[candidate_label]}"
+        labels.append(candidate_label)
     options = ["Select a file…", *labels]
     key = f"source_{role}"
     if st.session_state.get(key) not in options:
@@ -536,17 +590,17 @@ def _source_panel() -> tuple[ProjectData, str]:
     st.sidebar.header("Project files")
     uploaded = st.sidebar.file_uploader(
         "Project files",
-        type=["zip", "csv", "gz", "xlsx", "xlsm"],
+        type=["zip", "csv", "gz", "xlsx", "xlsm", "json"],
         accept_multiple_files=True,
         key="project_files",
-        help="Upload one project ZIP or individual files: LGp.csv, LLp.csv and the PSCAD input workbook. SA.xlsx and RunEnvelopePeaks.csv.gz are optional.",
+        help="Upload one project ZIP or individual files: LGp.csv, LLp.csv and the PSCAD input workbook. SA.xlsx and RunEnvelopePeaks.csv.gz are optional. EnvelopeExportManifest.json verifies files exported together.",
     )
     upload_payload = tuple((item.name, item.getvalue()) for item in (uploaded or []))
     try:
-        candidates = cached_source_discovery(upload_payload) if upload_payload else {role: [] for role in ("lg", "ll", "mm", "sa", "run_peaks")}
+        candidates = cached_source_discovery(upload_payload) if upload_payload else {role: [] for role in SOURCE_ROLES}
     except ValueError as exc:
         st.sidebar.error(str(exc))
-        candidates = {role: [] for role in ("lg", "ll", "mm", "sa", "run_peaks")}
+        candidates = {role: [] for role in SOURCE_ROLES}
     labels = {
         "lg": "LG results CSV",
         "ll": "LL results CSV",
@@ -554,15 +608,21 @@ def _source_panel() -> tuple[ProjectData, str]:
         "sa": "SA workbook",
         "run_peaks": "Run envelope peaks CSV.GZ",
     }
-    selected = {role: _source_selector(role, labels[role], candidates[role]) for role in candidates}
+    selected = {
+        role: _source_selector(role, labels[role], candidates[role])
+        for role in candidates
+        if role != "manifest"
+    }
+    manifest_candidates = candidates["manifest"]
+    selected["manifest"] = manifest_candidates[0] if len(manifest_candidates) == 1 else None
     if upload_payload and not any(candidates.values()):
         st.sidebar.warning("No supported project inputs were found in the uploaded files.")
     elif upload_payload and any(selected[role] is None for role in ("lg", "ll", "mm")):
         st.sidebar.warning("Upload or select LGp.csv, LLp.csv and the PSCAD input workbook.")
-    signature = source_signature(selected)
+    signature = source_signature(selected, manifest_candidates)
     try:
         with st.spinner("Loading and validating source files…"):
-            project = cached_project_load(selected, signature)
+            project = cached_project_load(selected, signature, len(manifest_candidates))
     except Exception as exc:
         project = ProjectData(issues=[{"Severity": "Error", "Area": "Source loading", "Code": "load_error", "Message": str(exc), "Identifier": "", "Blocking": True}])
     return project, signature
@@ -1176,13 +1236,8 @@ def _render_ic_heatmaps(
     mms: list[str],
     plot_container_width: int | None,
 ) -> None:
-    run_resolved = bool(project.source_names.get("run_peaks"))
-    if run_resolved and (project.run_peaks is None or project.run_peaks.empty):
-        st.error(
-            "RunEnvelopePeaks.csv.gz was supplied but could not be loaded. Check Data & references → Validation; "
-            "the app will not substitute merged-envelope screening for an invalid run-resolved file."
-        )
-        return
+    run_resolved = project.run_peaks_accepted and project.run_peaks is not None and not project.run_peaks.empty
+    provenance_label, provenance_details = _export_provenance_summary(project)
 
     assessment_row = st.columns([1, 1, 1.1], gap="small", vertical_alignment="bottom")
     withstand = _valid_segmented_control(
@@ -1394,6 +1449,10 @@ def _render_ic_heatmaps(
         "LG source": project.source_names.get("lg", ""),
         "LL source": project.source_names.get("ll", ""),
         "MM workbook": project.source_names.get("mm", ""),
+        "Export provenance": provenance_label,
+        "Export provenance details": provenance_details,
+        "Run-peaks check": project.peak_match_result.message if project.peak_match_result else "Not checked",
+        "Envelope export manifest": project.source_names.get("manifest", ""),
     }
     if run_resolved:
         metadata["Missing Case × MM pairs"] = missing_case_mm_pairs
@@ -1465,6 +1524,10 @@ def _render_ic_heatmaps(
             voltage=voltage,
             measurement=measurement,
             withstand=withstand,
+            provenance_note=(
+                f"{provenance_label}. {provenance_details}\n"
+                f"Run-peaks check: {project.peak_match_result.message if project.peak_match_result else 'Not checked'}"
+            ),
         ),
         "ic_screening_heatmaps.zip",
         "application/zip",
@@ -1563,12 +1626,19 @@ def _render_data_references(project: ProjectData, signature: str) -> None:
     with st.expander("SA workbook template", expanded=False):
         st.download_button("Download SA template", create_blank_template, "SA_template.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="sa_template_download")
     st.markdown("#### Validation")
+    if project.peak_match_result:
+        st.caption(project.peak_match_result.message)
     _issue_summary(issues)
 
 
 def main() -> None:
     st.title("Voltage Envelopes")
     project, signature = _source_panel()
+    top_warning = project.peak_match_result.warning_message if project.peak_match_result else ""
+    if not top_warning and project.export_provenance_status == "invalid":
+        top_warning = "Export manifest could not be verified. See Data & references → Validation."
+    if top_warning:
+        st.warning(top_warning)
     tabs = st.tabs(
         ["Summary", "All envelopes", "IC Heatmaps", "Data & references"],
         default="Summary",

@@ -43,7 +43,11 @@ The optional exact filename `RunEnvelopePeaks.csv.gz` is a gzipped CSV with one 
 
 `Case, Run, Fault_type, MM_ID, LG_SFO_kV_peak, LG_TOV_kV_peak, LL_SFO_kV_peak, LL_TOV_kV_peak`.
 
-It supplies two fixed ranked points per measurement: SFO at index 0.004 s and TOV at 0.020 s. SIWL screening uses SFO; SDPF screening uses TOV, including the 0.020 s boundary. The app does not reinterpret these index values as elapsed exposure time or offer a changeover control in this mode. A valid run-peaks file replaces the merged source for IC Heatmaps only. A supplied but invalid file blocks heatmap screening rather than silently falling back to merged curves.
+It supplies two fixed ranked points per measurement: SFO at index 0.004 s and TOV at 0.020 s. SIWL screening uses SFO; SDPF screening uses TOV, including the 0.020 s boundary. The app does not reinterpret these index values as elapsed exposure time or offer a changeover control in this mode. An accepted run-peaks file replaces the merged source for IC Heatmaps only. Summary and All envelopes always continue to use LGp/LLp.
+
+Before enabling run-resolved heatmaps, the app either verifies an exact schema-v1 export manifest for the selected LG/LL/gzip bytes, or—when the manifest is absent or its valid LG/LL entries match but do not certify the selected gzip—checks the parsed representative points. The numeric check covers every finite LG/LL `Max_all` row at exactly 0.004 s and 0.020 s. It joins by `Case`, that row's `Run`, and `MM_name_all` to `MM_ID`, then compares the four corresponding SFO/TOV peak columns after NumPy one-decimal rounding, with only 1e-9 kV floating-point tolerance. All four measurement/rank groups and every eligible representative point must match. Fault labels are not part of the join. Missing/ambiguous identities, absent comparison keys, empty groups, unusable files or non-finite companion values do not count as matches.
+
+The numeric check runs once while the uploaded sources are parsed. A pass enables run-resolved heatmaps but does not establish exact file provenance or prove that non-governing runs match. A failed or incomplete check disables Run/Fault heatmap axes and returns IC Heatmaps to representative-envelope mode. Invalid, ambiguous or unsupported manifests, and manifests whose selected LG/LL bytes differ, block the numeric fallback. An unusable gzip also disables run-resolved heatmaps while leaving valid representative views available. With no gzip, the standard CSV-only workflow remains and no peak-check failure banner is shown.
 
 Y choices are `MM element`, `Run`, and `Fault type` when the file has usable fault labels; `None` pools all selected records. For each cell, the numerator is the number of eligible run/MM records that exceed the selected threshold, and the denominator is the number of eligible run/MM records in that cell. Thus MM rows calculate across available runs, Run rows calculate across eligible MM elements in the run, and Fault type rows calculate across eligible MM/run records carrying that fault label. Missing metric values and invalid limits are excluded, not counted as safe. A selected Case × MM pair absent from the run-peaks source is listed as a missing pair, not as a run/MM observation; the app does not infer how many unrepresented runs should exist. These are percentages of supplied eligible records, not estimates of an unobserved run population or simulation probability.
 
@@ -51,7 +55,35 @@ Fault labels are supplied per `(Case, Run)` by the standalone exporter from PSCA
 
 Both modes use the matching MM-specific LG or LL IC limit; SDPF is converted from RMS to peak with `sqrt(2)`, and Safety margin is the selected withstand peak divided by 1.15. Missing, non-finite, non-positive or duplicate MM mappings are not eligible. Grey means no eligible observations; red means at least one actual-withstand exceedance; amber means safety-only exceedance; green means no exceedance. Red takes precedence. Amber and red intensity represent the corresponding incidence on fixed 0–100% scales. The hover reports the selected X/Y values and status. These comparisons are not an insulation-compliance conclusion and do not establish sustained overvoltage or SA performance. SA `Duration_s` values are not compared with ranked indices.
 
-The existing results workbook retains the active source observations, settings, counts, percentages, thresholds and exclusions. The report-chart ZIP contains only visible panels and paginates oversized matrices. Screening is cached by source-content signature and assessment settings; axis/group/split changes reuse screening results.
+The existing results workbook retains the active source observations, settings, counts, percentages, thresholds and exclusions. It records manifest provenance separately from the representative peak-check result. The report-chart ZIP contains only visible panels, paginates oversized matrices and includes `ExportProvenance.txt` with both statuses. Screening is cached by source-content signature and assessment settings; axis/group/split changes reuse screening results.
+
+### Peak matching implementation
+
+At upload, the loader validates raw columns and values, trims `Case` and `MM_ID`, converts `Run` and the four metrics once, then rejects duplicate `(Case, Run, MM_ID)` keys, including collisions introduced by that normalization. The matcher consumes this canonical table through one indexed lookup; it filters only the two fixed ranks from each parsed LG/LL frame and does not normalize or copy the full peaks table again.
+
+### Envelope export manifest
+
+`EnvelopeExportManifest.json` is an optional UTF-8 file in a project ZIP or an individual upload set. It certifies that selected envelope sources belong to the same export scope by their exact bytes, not by Case/Run/MM identifiers or filenames alone. Its supported shape is:
+
+```json
+{
+  "schema_version": 1,
+  "files": {
+    "lg": {"name": "LGp.csv", "sha256": "<64 lowercase hexadecimal characters>"},
+    "ll": {"name": "LLp.csv", "sha256": "<64 lowercase hexadecimal characters>"},
+    "run_peaks": {"name": "RunEnvelopePeaks.csv.gz", "sha256": "<64 lowercase hexadecimal characters>"}
+  }
+}
+```
+
+The `lg` and `ll` entries are required. `run_peaks` is optional and certifies only the exact gzip file produced in the same export. Its hash is over the compressed file bytes, not the decompressed CSV. The stable `name` values map each role and contain no project path or identifier. Duplicate JSON keys, unknown schema versions or roles, malformed entries, invalid lowercase SHA-256 digests, and duplicate manifest candidates are rejected.
+
+- If the valid manifest certifies the selected LG/LL and gzip bytes exactly, the app labels **Export manifest verified** and enables run-resolved heatmaps.
+- If the valid manifest certifies LG/LL but omits the selected gzip, or the gzip digest differs, the app keeps manifest provenance unverified and runs the representative-point check. A passing check enables run-resolved heatmaps, but outputs still identify that the manifest did not certify the gzip.
+- With no manifest, a selected gzip also needs to pass the representative-point check before run-resolved heatmaps are enabled. The Validation section reports `Envelope peaks match (N/N points)` separately from export-manifest provenance.
+- If a manifest is malformed, ambiguous, unsupported or mismatched against selected LG/LL bytes, the app warns above the view tabs and disables companion-derived results. If the peak check fails, is incomplete or cannot run, one concise warning appears above the tabs; the detailed reason/count is in Data & references → Validation. The app keeps valid representative-envelope views available. With no selected gzip and no invalid manifest, CSV-only use has no failure banner.
+
+The manifest does not alter CSV/gzip schemas, IC thresholds, ranked points or denominators. It verifies byte-level export provenance only; it does not validate the measurements or engineering interpretation.
 ## Surge-arrester workbook discovery
 
 Only `SA.xlsx` and `SA_*.xlsx` are SA candidates, matched case-insensitively. Excel lock files are skipped. `SAs.xlsx` and `SA analysis CIGRE method.xlsx` are not dashboard candidates. When more than one matching file exists, the source selector requires an explicit choice. If none exists, envelope and IC views continue without SA references.
@@ -76,7 +108,7 @@ The two-sheet template download contains `SA_Curves` and `MM_Assignment`. The fo
 
 ## Hosting and source replacement
 
-On hosted Streamlit, upload either one ZIP containing `LGp.csv`, `LLp.csv` and the PSCAD workbook, optionally with `SA.xlsx` or `SA_*.xlsx`, or upload those individual CSV/XLSX files. Do not combine the ZIP and individual files in one upload. Both paths are read in memory and are not written to disk. Use the uploader's X beside each file to remove it. The content signature changes when the selected upload set or file content changes, so the new source set is discovered, parsed and validated automatically. There is no local or server-folder input.
+On hosted Streamlit, upload either one ZIP containing `LGp.csv`, `LLp.csv` and the PSCAD workbook, optionally with `SA.xlsx` or `SA_*.xlsx`, `RunEnvelopePeaks.csv.gz`, and `EnvelopeExportManifest.json`, or upload those individual files. Do not combine the ZIP and individual files in one upload. Both paths are read in memory and are not written to disk. Use the uploader's X beside each file to remove it. The content signature changes when the selected upload set or file content changes, so the new source set is discovered, parsed and validated automatically. There is no local or server-folder input.
 
 ## Traceability
 

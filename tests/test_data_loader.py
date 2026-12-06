@@ -1,6 +1,8 @@
 from io import BytesIO
 import gzip
+import json
 import os
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -9,7 +11,17 @@ import pytest
 import pandas as pd
 
 from analysis import available_mms, nominal_voltages
-from data_loader import SourceCandidate, classify_filename, discover_sources, load_project_data, source_signature
+from ic_heatmaps import screen_run_peak_data
+from data_loader import (
+    EXPORT_MANIFEST_FILENAME,
+    SOURCE_ROLES,
+    SourceCandidate,
+    classify_filename,
+    discover_sources,
+    load_project_data,
+    source_signature,
+)
+from validation import compare_representative_peak_points
 
 
 def _zip(files: dict[str, bytes]) -> bytes:
@@ -18,6 +30,137 @@ def _zip(files: dict[str, bytes]) -> bytes:
         for name, content in files.items():
             archive.writestr(name, content)
     return output.getvalue()
+
+
+def _minimal_envelope_csv(value: float) -> bytes:
+    return pd.DataFrame(
+        [
+            {
+                "Time (s)": 0.004,
+                "Max_A": value,
+                "Max_B": value - 1,
+                "Max_C": value - 2,
+                "MM_name_A": "MM_A",
+                "MM_name_B": "MM_A",
+                "MM_name_C": "MM_A",
+                "Max_all": value,
+                "Case": "C1_F01",
+                "Run": 1,
+                "Fault_type": "AG",
+                "MM_name_all": "MM_A",
+            }
+        ]
+    ).to_csv(index=False).encode("utf-8")
+
+
+def _minimal_run_peaks(value: float) -> bytes:
+    rows = pd.DataFrame(
+        [
+            {
+                "Case": "C1_F01",
+                "Run": 1,
+                "Fault_type": "AG",
+                "MM_ID": "MM_A",
+                "LG_SFO_kV_peak": value,
+                "LG_TOV_kV_peak": value,
+                "LL_SFO_kV_peak": value,
+                "LL_TOV_kV_peak": value,
+            }
+        ]
+    )
+    return gzip.compress(rows.to_csv(index=False).encode("utf-8"))
+
+
+def _ranked_envelope_csv(
+    sfo: float,
+    tov: float,
+    *,
+    case: str = "C1_F01",
+    run: int = 1,
+    mm_id: str = "MM_A",
+) -> bytes:
+    return pd.DataFrame(
+        [
+            {
+                "Time (s)": rank_s,
+                "Max_A": value,
+                "Max_B": value - 1,
+                "Max_C": value - 2,
+                "MM_name_A": mm_id,
+                "MM_name_B": mm_id,
+                "MM_name_C": mm_id,
+                "Max_all": value,
+                "Case": case,
+                "Run": run,
+                "Fault_type": "AG",
+                "MM_name_all": mm_id,
+            }
+            for rank_s, value in ((0.004, sfo), (0.020, tov))
+        ]
+    ).to_csv(index=False).encode("utf-8")
+
+
+def _ranked_run_peaks(
+    lg_sfo: float = 100.0,
+    lg_tov: float = 100.0,
+    ll_sfo: float = 100.0,
+    ll_tov: float = 100.0,
+    *,
+    case: str = "C1_F01",
+    run: int = 1,
+    mm_id: str = "MM_A",
+) -> bytes:
+    rows = pd.DataFrame(
+        [
+            {
+                "Case": case,
+                "Run": run,
+                "Fault_type": "AG",
+                "MM_ID": mm_id,
+                "LG_SFO_kV_peak": lg_sfo,
+                "LG_TOV_kV_peak": lg_tov,
+                "LL_SFO_kV_peak": ll_sfo,
+                "LL_TOV_kV_peak": ll_tov,
+            }
+        ]
+    )
+    return gzip.compress(rows.to_csv(index=False).encode("utf-8"))
+
+
+def _parsed_ranked_sources(*, run: int = 1):
+    lg = pd.read_csv(BytesIO(_ranked_envelope_csv(100.04, 100.06, run=run)))
+    ll = pd.read_csv(BytesIO(_ranked_envelope_csv(100.04, 100.06, run=run)))
+    peaks = pd.read_csv(BytesIO(gzip.decompress(_ranked_run_peaks(100.0, 100.1, 100.0, 100.1))))
+    return lg, ll, peaks
+
+
+def _manifest_bytes(lg: bytes, ll: bytes, run_peaks: bytes | None = None) -> bytes:
+    files = {
+        "lg": {"name": "LGp.csv", "sha256": sha256(lg).hexdigest()},
+        "ll": {"name": "LLp.csv", "sha256": sha256(ll).hexdigest()},
+    }
+    if run_peaks is not None:
+        files["run_peaks"] = {
+            "name": "RunEnvelopePeaks.csv.gz",
+            "sha256": sha256(run_peaks).hexdigest(),
+        }
+    return json.dumps({"schema_version": 1, "files": files}).encode("utf-8")
+
+
+def _load_bundle(files: dict[str, bytes], *, selected_lg: int = 0):
+    archive = _zip({f"Project/{name}": value for name, value in files.items()})
+    candidates = discover_sources([("project.zip", archive)])
+    selected = {
+        role: (
+            role_candidates[selected_lg]
+            if role == "lg" and len(role_candidates) > selected_lg
+            else role_candidates[0]
+            if len(role_candidates) == 1
+            else None
+        )
+        for role, role_candidates in candidates.items()
+    }
+    return candidates, load_project_data(selected, len(candidates["manifest"]))
 
 
 def test_zip_discovery_keeps_multiple_candidates_and_skips_export_directories():
@@ -38,6 +181,7 @@ def test_zip_discovery_keeps_multiple_candidates_and_skips_export_directories():
     assert candidates["mm"][0].filename == "Input_Data_PSCAD_Python_v11.xlsx"
     assert candidates["sa"][0].filename == "SA.xlsx"
     assert candidates["run_peaks"][0].filename == "RunEnvelopePeaks.csv.gz"
+    assert set(candidates) == set(SOURCE_ROLES)
 
 
 def test_discovery_accepts_individual_uploaded_csv_and_excel_files():
@@ -47,6 +191,7 @@ def test_discovery_accepts_individual_uploaded_csv_and_excel_files():
         ("Input_Data_PSCAD_Python_v11.xlsx", b"workbook"),
         ("SA.xlsx", b"SA workbook"),
         ("RunEnvelopePeaks.csv.gz", b"gzip"),
+        (EXPORT_MANIFEST_FILENAME, b"{}"),
     ]
 
     candidates = discover_sources(files)
@@ -57,9 +202,11 @@ def test_discovery_accepts_individual_uploaded_csv_and_excel_files():
     assert candidates["mm"][0].filename == "Input_Data_PSCAD_Python_v11.xlsx"
     assert candidates["sa"][0].filename == "SA.xlsx"
     assert candidates["run_peaks"][0].filename == "RunEnvelopePeaks.csv.gz"
-    assert set(candidates) == {"lg", "ll", "mm", "sa", "run_peaks"}
+    assert candidates["manifest"][0].filename == EXPORT_MANIFEST_FILENAME
+    assert set(candidates) == set(SOURCE_ROLES)
     assert classify_filename("RunEnvelopePeaks.csv.gz") == "run_peaks"
     assert classify_filename("RunEnvelopes.csv.gz") is None
+    assert classify_filename(EXPORT_MANIFEST_FILENAME) == "manifest"
 
 
 def test_mm_workbook_filename_accepts_both_011_and_v11_versions():
@@ -75,11 +222,36 @@ def test_run_peak_gzip_is_loaded_and_conflicting_fault_labels_are_unclassified()
         ]
     )
     content = gzip.compress(rows.to_csv(index=False).encode("utf-8"))
-    loaded = load_project_data(
-        {"run_peaks": SourceCandidate("run_peaks", "RunEnvelopePeaks.csv.gz", "Uploaded", data=content)}
-    )
+    envelope_rows = {"LG": [], "LL": []}
+    for peak in rows.to_dict("records"):
+        for measurement in ("LG", "LL"):
+            for rank_s, metric in ((0.004, "SFO"), (0.020, "TOV")):
+                value = peak[f"{measurement}_{metric}_kV_peak"]
+                envelope_rows[measurement].append(
+                    {
+                        "Time (s)": rank_s,
+                        "Max_A": value,
+                        "Max_B": value - 1,
+                        "Max_C": value - 2,
+                        "MM_name_A": peak["MM_ID"],
+                        "MM_name_B": peak["MM_ID"],
+                        "MM_name_C": peak["MM_ID"],
+                        "Max_all": value,
+                        "Case": peak["Case"],
+                        "Run": peak["Run"],
+                        "Fault_type": peak["Fault_type"],
+                        "MM_name_all": peak["MM_ID"],
+                    }
+                )
+    selected = {
+        "lg": SourceCandidate("lg", "LGp.csv", "Uploaded", data=pd.DataFrame(envelope_rows["LG"]).to_csv(index=False).encode("utf-8")),
+        "ll": SourceCandidate("ll", "LLp.csv", "Uploaded", data=pd.DataFrame(envelope_rows["LL"]).to_csv(index=False).encode("utf-8")),
+        "run_peaks": SourceCandidate("run_peaks", "RunEnvelopePeaks.csv.gz", "Uploaded", data=content),
+    }
+    loaded = load_project_data(selected)
 
     assert loaded.run_peaks is not None
+    assert loaded.run_peaks_accepted
     assert loaded.run_peaks["Run"].astype(int).tolist() == [1, 1]
     assert loaded.run_peaks["Fault_type"].isna().all()
     assert any(issue["Code"] == "inconsistent_fault_mapping" for issue in loaded.issues)
@@ -98,6 +270,31 @@ def test_run_peak_duplicate_case_run_mm_key_blocks_run_resolved_source():
 
     assert loaded.run_peaks is None
     assert any(issue["Code"] == "duplicate_run_mm" and issue["Blocking"] for issue in loaded.issues)
+
+
+@pytest.mark.parametrize("identity_column", ["Case", "MM_ID"])
+def test_run_peak_keys_colliding_after_identity_normalization_are_blocked(identity_column):
+    rows = pd.read_csv(BytesIO(gzip.decompress(_ranked_run_peaks())))
+    duplicate = rows.iloc[0].copy()
+    duplicate[identity_column] = f" {duplicate[identity_column]} "
+    rows = pd.concat([rows, duplicate.to_frame().T], ignore_index=True)
+    peaks = gzip.compress(rows.to_csv(index=False).encode("utf-8"))
+    _, loaded = _load_bundle(
+        {
+            "LGp.csv": _ranked_envelope_csv(100.0, 100.0),
+            "LLp.csv": _ranked_envelope_csv(100.0, 100.0),
+            "RunEnvelopePeaks.csv.gz": peaks,
+        }
+    )
+
+    assert loaded.run_peaks is None
+    assert not loaded.run_peaks_accepted
+    assert loaded.peak_match_result is not None
+    assert loaded.peak_match_result.status == "unusable"
+    assert any(
+        issue["Code"] == "duplicate_normalized_run_mm" and issue["Blocking"]
+        for issue in loaded.issues
+    )
 
 
 def test_discovery_rejects_zip_mixed_with_individual_uploads():
@@ -133,7 +330,364 @@ def test_zip_discovery_recognises_only_the_supported_run_peak_filename():
     assert [candidate.filename for candidate in candidates["lg"]] == ["LGp.csv"]
     assert [candidate.filename for candidate in candidates["ll"]] == ["LLp.csv"]
     assert [candidate.filename for candidate in candidates["run_peaks"]] == ["RunEnvelopePeaks.csv.gz"]
-    assert set(candidates) == {"lg", "ll", "mm", "sa", "run_peaks"}
+    assert set(candidates) == set(SOURCE_ROLES)
+
+
+def test_manifest_verifies_exact_individual_and_zip_source_bytes():
+    lg = _minimal_envelope_csv(120.0)
+    ll = _minimal_envelope_csv(110.0)
+    peaks = _minimal_run_peaks(105.0)
+    files = {
+        "LGp.csv": lg,
+        "LLp.csv": ll,
+        "RunEnvelopePeaks.csv.gz": peaks,
+        EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll, peaks),
+    }
+
+    zip_candidates, zip_project = _load_bundle(files)
+    individual_candidates = discover_sources(list(files.items()))
+    individual_selected = {
+        role: role_candidates[0] if len(role_candidates) == 1 else None
+        for role, role_candidates in individual_candidates.items()
+    }
+    individual_project = load_project_data(individual_selected, len(individual_candidates["manifest"]))
+
+    assert len(zip_candidates["manifest"]) == 1
+    assert zip_project.export_provenance_status == individual_project.export_provenance_status == "verified"
+    assert zip_project.run_peaks is not None and len(zip_project.run_peaks) == 1
+    assert individual_project.run_peaks is not None and len(individual_project.run_peaks) == 1
+
+
+def test_manifest_rejects_stale_gzip_even_when_case_run_mm_ids_are_unchanged():
+    lg = _ranked_envelope_csv(100.0, 100.0)
+    ll = _ranked_envelope_csv(100.0, 100.0)
+    certified_peaks = _ranked_run_peaks()
+    stale_peaks = _ranked_run_peaks(ll_tov=99.0)
+    files = {
+        "LGp.csv": lg,
+        "LLp.csv": ll,
+        "RunEnvelopePeaks.csv.gz": stale_peaks,
+        EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll, certified_peaks),
+    }
+
+    _, project = _load_bundle(files)
+
+    assert project.lg is not None and project.ll is not None
+    assert project.export_provenance_status == "partial"
+    assert not project.run_peaks_rejected_by_manifest
+    assert project.run_peaks is None
+    assert project.peak_match_result is not None
+    assert project.peak_match_result.status == "mismatch"
+    assert project.peak_match_result.mismatched_points == 1
+    assert project.peak_match_result.warning_message == "Run peaks don’t match the LG/LL envelopes. Run-level heatmaps are off."
+
+
+def test_stale_gzip_example_changes_ll_sdpf_actual_count_from_one_of_three_to_zero_of_three():
+    rows = pd.DataFrame(
+        [
+            {"Case": "C1_F01", "Run": run, "Fault_type": "AG", "MM_ID": "MM_A", "LG_SFO_kV_peak": 50.0, "LG_TOV_kV_peak": 50.0, "LL_SFO_kV_peak": 50.0, "LL_TOV_kV_peak": voltage}
+            for run, voltage in ((1, 101.0), (2, 95.0), (3, 80.0))
+        ]
+    )
+    certified = gzip.compress(rows.to_csv(index=False).encode("utf-8"))
+    stale_rows = rows.copy()
+    stale_rows.loc[0, "LL_TOV_kV_peak"] = 95.0
+    stale = gzip.compress(stale_rows.to_csv(index=False).encode("utf-8"))
+    limits = pd.DataFrame(
+        [{"Group": "MM_A", "Un": 66.0, "SDPF_LL": 70.0, "SIWL_LL": 250.0}]
+    )
+    certified_screen = screen_run_peak_data(pd.read_csv(BytesIO(gzip.decompress(certified))), limits, "LL", "SDPF")
+    stale_screen = screen_run_peak_data(pd.read_csv(BytesIO(gzip.decompress(stale))), limits, "LL", "SDPF")
+    assert certified_screen.eligible["Actual withstand exceeded"].sum() == 1
+    assert len(certified_screen.eligible) == 3
+    assert stale_screen.eligible["Actual withstand exceeded"].sum() == 0
+    assert len(stale_screen.eligible) == 3
+
+
+def test_manifest_rejects_mixed_representative_files_but_accepts_selected_matching_duplicate_candidate():
+    lg = _minimal_envelope_csv(120.0)
+    ll = _minimal_envelope_csv(110.0)
+    peaks = _minimal_run_peaks(105.0)
+    files = {
+        "LGp.csv": _minimal_envelope_csv(100.0),
+        "LGp_revised.csv": lg,
+        "LLp.csv": ll,
+        "RunEnvelopePeaks.csv.gz": peaks,
+        EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll, peaks),
+    }
+
+    candidates, matching_project = _load_bundle(files, selected_lg=1)
+    _, mixed_project = _load_bundle(files, selected_lg=0)
+
+    assert [candidate.filename for candidate in candidates["lg"]] == ["LGp.csv", "LGp_revised.csv"]
+    assert matching_project.export_provenance_status == "verified"
+    assert matching_project.run_peaks is not None
+    assert mixed_project.export_provenance_status == "invalid"
+    assert mixed_project.run_peaks is None
+    assert mixed_project.lg is not None and mixed_project.ll is not None
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        b"{",
+        b'{"schema_version":2,"files":{}}',
+        b'{"schema_version":1,"schema_version":1,"files":{}}',
+        b'{"schema_version":1,"files":{"lg":{"name":"LGp.csv","sha256":"ABC"},"ll":{"name":"LLp.csv","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}',
+    ],
+)
+def test_malformed_unsupported_duplicate_key_and_bad_digest_manifests_fail_closed(manifest: bytes):
+    lg = _minimal_envelope_csv(120.0)
+    ll = _minimal_envelope_csv(110.0)
+    peaks = _minimal_run_peaks(105.0)
+    _, project = _load_bundle(
+        {
+            "LGp.csv": lg,
+            "LLp.csv": ll,
+            "RunEnvelopePeaks.csv.gz": peaks,
+            EXPORT_MANIFEST_FILENAME: manifest,
+        }
+    )
+
+    assert project.export_provenance_status == "invalid"
+    assert project.run_peaks_rejected_by_manifest
+    assert project.run_peaks is None
+    assert project.lg is not None and project.ll is not None
+
+
+def test_duplicate_manifest_candidates_are_ambiguous_and_fail_closed():
+    lg = _minimal_envelope_csv(120.0)
+    ll = _minimal_envelope_csv(110.0)
+    peaks = _minimal_run_peaks(105.0)
+    manifest = _manifest_bytes(lg, ll, peaks)
+    archive_bytes = BytesIO()
+    with ZipFile(archive_bytes, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("Project/LGp.csv", lg)
+        archive.writestr("Project/LLp.csv", ll)
+        archive.writestr("Project/RunEnvelopePeaks.csv.gz", peaks)
+        archive.writestr(f"Project/{EXPORT_MANIFEST_FILENAME}", manifest)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr(f"Project/{EXPORT_MANIFEST_FILENAME}", manifest)
+    candidates = discover_sources([("project.zip", archive_bytes.getvalue())])
+    selected = {
+        role: role_candidates[0] if len(role_candidates) == 1 else None
+        for role, role_candidates in candidates.items()
+    }
+
+    project = load_project_data(selected, len(candidates["manifest"]))
+
+    assert len(candidates["manifest"]) == 2
+    assert project.export_provenance_status == "invalid"
+    assert project.run_peaks_rejected_by_manifest
+    assert project.run_peaks is None
+
+
+def test_missing_manifest_only_accepts_run_peaks_when_representative_points_match():
+    _, project = _load_bundle(
+        {
+            "LGp.csv": _ranked_envelope_csv(105.04, 99.99),
+            "LLp.csv": _ranked_envelope_csv(210.06, 80.04),
+            "RunEnvelopePeaks.csv.gz": _ranked_run_peaks(
+                105.0, 100.0, 210.1, 80.0
+            ),
+        }
+    )
+
+    assert project.export_provenance_status == "absent"
+    assert not project.run_peaks_rejected_by_manifest
+    assert project.run_peaks_accepted
+    assert project.run_peaks is not None
+    assert project.peak_match_result is not None
+    assert project.peak_match_result.status == "matched"
+    assert project.peak_match_result.matched_points == 4
+    assert project.peak_match_result.total_points == 4
+    assert not project.peak_match_result.warning_message
+    assert "Export provenance remains unverified" in project.peak_match_result.message
+    assert "No EnvelopeExportManifest.json" in project.export_provenance_message
+
+
+def test_missing_manifest_changed_peak_with_same_identity_is_rejected():
+    _, project = _load_bundle(
+        {
+            "LGp.csv": _ranked_envelope_csv(100.0, 100.0),
+            "LLp.csv": _ranked_envelope_csv(100.0, 100.0),
+            "RunEnvelopePeaks.csv.gz": _ranked_run_peaks(ll_tov=100.2),
+        }
+    )
+
+    assert project.peak_match_result is not None
+    assert project.peak_match_result.status == "mismatch"
+    assert project.peak_match_result.matched_points == 3
+    assert project.peak_match_result.mismatched_points == 1
+    assert project.run_peaks is None
+
+
+def test_representative_peak_match_requires_all_four_measurement_rank_groups():
+    lg, ll, peaks = _parsed_ranked_sources()
+    ll = ll.loc[ll["Time (s)"].ne(0.020)].copy()
+
+    result = compare_representative_peak_points(lg, ll, peaks)
+
+    assert result.status == "incomplete"
+    assert result.matched_points == 3
+    assert result.total_points == 3
+    assert result.missing_points == 0
+    assert "LL 20 ms" in result.message
+
+
+def test_representative_peak_match_reports_unmatched_identity_as_unavailable_coverage():
+    lg, ll, peaks = _parsed_ranked_sources()
+    peaks["Run"] = 2
+
+    result = compare_representative_peak_points(lg, ll, peaks)
+
+    assert result.status == "no_comparable_points"
+    assert result.matched_points == 0
+    assert result.total_points == 4
+    assert result.missing_points == 4
+    assert "no unique finite Case/Run/MM values matched" in result.message
+
+
+def test_ambiguous_run_peak_keys_do_not_count_as_matches():
+    lg, ll, peaks = _parsed_ranked_sources()
+    peaks = pd.concat([peaks, peaks], ignore_index=True)
+
+    result = compare_representative_peak_points(lg, ll, peaks)
+
+    assert result.status == "no_comparable_points"
+    assert result.matched_points == 0
+    assert result.missing_points == 4
+
+
+def test_no_finite_representative_points_returns_specific_unavailable_reason():
+    lg, ll, peaks = _parsed_ranked_sources()
+    lg["Time (s)"] = 0.010
+    ll["Time (s)"] = 0.010
+
+    result = compare_representative_peak_points(lg, ll, peaks)
+
+    assert result.status == "no_points"
+    assert result.warning_message
+    assert "no finite LG/LL Max_all samples" in result.message
+
+
+def test_run_peak_matching_uses_case_run_and_mm_for_usual_and_pni_rows():
+    for case, mm_ids in (
+        ("C1_F01", ["MM_66_BUS1"]),
+        ("C1_F01", ["MM_66_HKW", "MM_66_STR_A"]),
+    ):
+        envelope_rows = [
+            {
+                "Time (s)": rank_s,
+                "Max_A": value,
+                "Max_B": value - 1,
+                "Max_C": value - 2,
+                "MM_name_A": mm_id,
+                "MM_name_B": mm_id,
+                "MM_name_C": mm_id,
+                "Max_all": value,
+                "Case": case,
+                "Run": 1,
+                "Fault_type": "AG",
+                "MM_name_all": mm_id,
+            }
+            for mm_id in mm_ids
+            for rank_s, value in ((0.004, 100.04), (0.020, 90.06))
+        ]
+        lg = pd.DataFrame(envelope_rows)
+        ll = pd.DataFrame(envelope_rows)
+        peak_rows = pd.DataFrame(
+            [
+                {
+                    "Case": case,
+                    "Run": 1,
+                    "Fault_type": "ABG",
+                    "MM_ID": mm_id,
+                    "LG_SFO_kV_peak": 100.0,
+                    "LG_TOV_kV_peak": 90.1,
+                    "LL_SFO_kV_peak": 100.0,
+                    "LL_TOV_kV_peak": 90.1,
+                }
+                for mm_id in mm_ids
+            ]
+        )
+
+        result = compare_representative_peak_points(lg, ll, peak_rows)
+
+        assert result.status == "matched"
+        assert result.matched_points == 4 * len(mm_ids)
+        assert result.total_points == 4 * len(mm_ids)
+
+
+def test_valid_manifest_without_companion_is_representative_only():
+    lg = _minimal_envelope_csv(120.0)
+    ll = _minimal_envelope_csv(110.0)
+    _, project = _load_bundle(
+        {
+            "LGp.csv": lg,
+            "LLp.csv": ll,
+            EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll),
+        }
+    )
+
+    assert project.export_provenance_status == "verified"
+    assert project.run_peaks is None
+    assert not project.run_peaks_rejected_by_manifest
+
+
+def test_csv_only_without_manifest_remains_representative_only_and_unverified():
+    _, project = _load_bundle(
+        {
+            "LGp.csv": _minimal_envelope_csv(120.0),
+            "LLp.csv": _minimal_envelope_csv(110.0),
+        }
+    )
+
+    assert project.export_provenance_status == "absent"
+    assert project.lg is not None and project.ll is not None
+    assert project.run_peaks is None
+
+
+def test_valid_manifest_without_peak_entry_allows_numeric_match_but_stays_unverified():
+    lg = _ranked_envelope_csv(100.0, 100.0)
+    ll = _ranked_envelope_csv(100.0, 100.0)
+    peaks = _ranked_run_peaks()
+    _, project = _load_bundle(
+        {
+            "LGp.csv": lg,
+            "LLp.csv": ll,
+            "RunEnvelopePeaks.csv.gz": peaks,
+            EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll),
+        }
+    )
+
+    assert project.export_provenance_status == "partial"
+    assert not project.run_peaks_rejected_by_manifest
+    assert project.run_peaks_accepted
+    assert project.run_peaks is not None
+    assert project.peak_match_result is not None
+    assert project.peak_match_result.status == "matched"
+    assert "Export provenance remains unverified" in project.peak_match_result.message
+
+
+def test_valid_manifest_with_mismatched_unlisted_peaks_falls_back_to_representative_mode():
+    lg = _ranked_envelope_csv(100.0, 100.0)
+    ll = _ranked_envelope_csv(100.0, 100.0)
+    peaks = _ranked_run_peaks(ll_tov=99.0)
+    _, project = _load_bundle(
+        {
+            "LGp.csv": lg,
+            "LLp.csv": ll,
+            "RunEnvelopePeaks.csv.gz": peaks,
+            EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll),
+        }
+    )
+
+    assert project.export_provenance_status == "partial"
+    assert project.peak_match_result is not None
+    assert project.peak_match_result.status == "mismatch"
+    assert not project.run_peaks_accepted
+    assert project.run_peaks is None
 
 
 def test_invalid_zip_reports_a_clear_input_error():

@@ -38,7 +38,15 @@ def test_xlsx_export_has_selected_values_and_provenance_metadata():
         pd.DataFrame([{"Case": "Case 000", "MM_ID": "MM_000", "Peak (kV peak)": 502}]),
         reference,
         pd.DataFrame([{"Severity": "Note", "Code": "sample"}]),
-        {"Cases": ["Case 000"], "Units": "kV peak", "IC factor": 1.15},
+        {
+            "Cases": ["Case 000"],
+            "Units": "kV peak",
+            "IC factor": 1.15,
+            "Export provenance": "Export provenance unverified",
+            "Export provenance details": "No EnvelopeExportManifest.json was supplied.",
+            "Run-peaks check": "Envelope peaks match (4/4 representative points). Export provenance remains unverified.",
+            "Envelope export manifest": "",
+        },
     )
     workbook = load_workbook(BytesIO(workbook_bytes), read_only=True, data_only=True)
     try:
@@ -49,6 +57,10 @@ def test_xlsx_export_has_selected_values_and_provenance_metadata():
         metadata = {row[0]: row[1] for row in metadata_rows[1:]}
         assert metadata["Units"] == "kV peak"
         assert metadata["IC factor"] == "1.15"
+        assert metadata["Export provenance"] == "Export provenance unverified"
+        assert metadata["Export provenance details"] == "No EnvelopeExportManifest.json was supplied."
+        assert metadata["Run-peaks check"] == "Envelope peaks match (4/4 representative points). Export provenance remains unverified."
+        assert metadata["Envelope export manifest"] is None
         assert metadata["Assessment status"] == "Reference comparison on envelope index"
     finally:
         workbook.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -44,6 +45,196 @@ RUN_PEAK_COLUMNS = (
     "LL_TOV_kV_peak",
 )
 RUN_PEAK_VALUE_COLUMNS = RUN_PEAK_COLUMNS[4:]
+RUN_PEAK_RANK_TOLERANCE_KV = 1e-9
+RUN_PEAK_EXPORT_DECIMALS = 1
+
+
+@dataclass(frozen=True)
+class PeakMatchResult:
+    status: str
+    message: str
+    matched_points: int = 0
+    total_points: int = 0
+    mismatched_points: int = 0
+    missing_points: int = 0
+    warning_message: str = ""
+
+
+def compare_representative_peak_points(
+    lg: pd.DataFrame | None,
+    ll: pd.DataFrame | None,
+    run_peaks: pd.DataFrame,
+) -> PeakMatchResult:
+    """Match prepared LG/LL rank points against the validated peak lookup."""
+    envelope_specs = (
+        ("LG", lg, "LG_SFO_kV_peak", "LG_TOV_kV_peak"),
+        ("LL", ll, "LL_SFO_kV_peak", "LL_TOV_kV_peak"),
+    )
+    key_columns = ["Case", "Run", "MM_ID"]
+    required_envelope_columns = {"Case", "Run", "MM_name_all", "Time (s)", "Max_all"}
+    if lg is None or ll is None:
+        return PeakMatchResult(
+            "unusable",
+            "Peak check unavailable: both valid LG and LL envelopes are required.",
+            warning_message="Run peaks could not be checked because valid LG/LL envelopes are unavailable. Run-level heatmaps are off.",
+        )
+    for measurement, frame, _, _ in envelope_specs:
+        if frame is None or not required_envelope_columns.issubset(frame.columns):
+            return PeakMatchResult(
+                "unusable",
+                f"Peak check unavailable: the {measurement} envelope is missing required matching columns.",
+                warning_message=f"Run peaks could not be checked because the {measurement} envelope is unusable. Run-level heatmaps are off.",
+            )
+    if not set(key_columns + list(RUN_PEAK_VALUE_COLUMNS)).issubset(run_peaks.columns):
+        return PeakMatchResult(
+            "unusable",
+            "Peak check unavailable: RunEnvelopePeaks.csv.gz is missing required identity or value columns.",
+            warning_message="RunEnvelopePeaks.csv.gz is unusable. Run-level heatmaps are off; see Data & references → Validation.",
+        )
+
+    point_frames: list[pd.DataFrame] = []
+    group_counts: dict[str, int] = {}
+    metric_indices = {column: index for index, column in enumerate(RUN_PEAK_VALUE_COLUMNS)}
+    for measurement, frame, sfo_column, tov_column in envelope_specs:
+        samples = frame.loc[
+            frame["Time (s)"].isin((0.004, 0.020)),
+            ["Time (s)", "Case", "Run", "MM_name_all", "Max_all"],
+        ].copy()
+        samples["Max_all"] = pd.to_numeric(samples["Max_all"], errors="coerce")
+        finite = np.isfinite(samples["Max_all"].to_numpy(dtype=float, na_value=np.nan))
+        samples = samples.loc[finite].copy()
+        samples["Rank_s"] = samples.pop("Time (s)")
+        samples["Envelope_kV"] = samples.pop("Max_all")
+        samples["Case"] = samples["Case"].astype("string")
+        samples["MM_ID"] = samples.pop("MM_name_all").astype("string")
+        samples["Measurement"] = measurement
+        samples["Peak_index"] = samples["Rank_s"].map(
+            {0.004: metric_indices[sfo_column], 0.020: metric_indices[tov_column]}
+        )
+        for rank_s in (0.004, 0.020):
+            group_counts[f"{measurement} {rank_s * 1000:g} ms"] = int(
+                samples["Rank_s"].eq(rank_s).sum()
+            )
+        point_frames.append(samples)
+
+    points = pd.concat(point_frames, ignore_index=True)
+    total_points = len(points)
+    empty_groups = [group for group, count in group_counts.items() if count == 0]
+    if total_points == 0:
+        return PeakMatchResult(
+            "no_points",
+            "Peak check unavailable: no finite LG/LL Max_all samples exist at the 0.004 s and 0.020 s ranked points.",
+            warning_message="Run peaks could not be checked: no comparable LG/LL ranked points are available. Run-level heatmaps are off; see Data & references → Validation.",
+        )
+
+    run_values = pd.to_numeric(points["Run"], errors="coerce")
+    finite_run = np.isfinite(run_values.to_numpy(dtype=float, na_value=np.nan))
+    integral_run = finite_run & run_values.mod(1).fillna(0).eq(0).to_numpy()
+    valid_identity = (
+        points["Case"].notna()
+        & points["Case"].str.strip().ne("")
+        & points["MM_ID"].notna()
+        & points["MM_ID"].str.strip().ne("")
+        & integral_run
+    ).fillna(False)
+    points["Run"] = run_values.where(integral_run).astype("Int64")
+    duplicate_point_keys = points.loc[valid_identity].duplicated(
+        ["Measurement", "Rank_s", "Case", "Run", "MM_ID"], keep=False
+    )
+    ambiguous_ids = points.loc[valid_identity].index[duplicate_point_keys]
+    valid_identity.loc[ambiguous_ids] = False
+
+    peak_lookup = run_peaks.set_index(key_columns)[list(RUN_PEAK_VALUE_COLUMNS)]
+    if not peak_lookup.index.is_unique:
+        return PeakMatchResult(
+            "no_comparable_points",
+            f"Peak check unavailable: no unique finite Case/Run/MM values matched the {total_points:,} required representative points.",
+            total_points=total_points,
+            missing_points=total_points,
+            warning_message="Run peaks have no comparable LG/LL ranked points. Run-level heatmaps are off; see Data & references → Validation.",
+        )
+
+    join_points = points.loc[valid_identity].copy()
+    query_keys = pd.MultiIndex.from_frame(join_points[key_columns], names=key_columns)
+    candidate_values = peak_lookup.reindex(query_keys).to_numpy(dtype=float, na_value=np.nan)
+    metric_positions = join_points["Peak_index"].to_numpy(dtype=np.intp)
+    peak_values = candidate_values[np.arange(len(join_points)), metric_positions]
+    compared = np.isfinite(peak_values)
+    rounded_envelope = np.round(
+        join_points["Envelope_kV"].to_numpy(dtype=float), RUN_PEAK_EXPORT_DECIMALS
+    )
+    matches = compared & np.isclose(
+        rounded_envelope,
+        peak_values,
+        rtol=0.0,
+        atol=RUN_PEAK_RANK_TOLERANCE_KV,
+    )
+    matched_points = int(matches.sum())
+    compared_points = int(compared.sum())
+    mismatched_points = compared_points - matched_points
+    missing_points = total_points - compared_points
+
+    if compared_points == 0:
+        message = (
+            f"Peak check unavailable: no unique finite Case/Run/MM values matched "
+            f"the {total_points:,} required representative points."
+        )
+        if empty_groups:
+            message += f" No finite samples were available for {', '.join(empty_groups)}."
+        warning = "Run peaks have no comparable LG/LL ranked points. Run-level heatmaps are off; see Data & references → Validation."
+        return PeakMatchResult(
+            "no_comparable_points", message, 0, total_points, 0, total_points, warning
+        )
+
+    if missing_points or empty_groups:
+        details = [f"{matched_points:,}/{total_points:,} points match"]
+        if missing_points:
+            details.append(f"{missing_points:,} keys or values are unavailable")
+        if mismatched_points:
+            details.append(f"{mismatched_points:,} values differ at 0.1 kV precision")
+        if empty_groups:
+            details.append(f"no finite points for {', '.join(empty_groups)}")
+        message = "Peak check incomplete: " + "; ".join(details) + "."
+        reason_parts = []
+        if missing_points:
+            reason_parts.append(f"{missing_points:,} representative points are missing or ambiguous")
+        if empty_groups:
+            reason_parts.append(f"no finite points for {', '.join(empty_groups)}")
+        warning = (
+            f"Run peaks could not be fully matched: {'; '.join(reason_parts)}. "
+            "Run-level heatmaps are off."
+        )
+        return PeakMatchResult(
+            "incomplete",
+            message,
+            matched_points,
+            total_points,
+            mismatched_points,
+            missing_points,
+            warning,
+        )
+
+    if mismatched_points:
+        message = (
+            f"Envelope peaks do not match: {mismatched_points:,} of {total_points:,} "
+            "representative points differ after 0.1 kV rounding."
+        )
+        return PeakMatchResult(
+            "mismatch",
+            message,
+            matched_points,
+            total_points,
+            mismatched_points,
+            0,
+            "Run peaks don’t match the LG/LL envelopes. Run-level heatmaps are off.",
+        )
+
+    return PeakMatchResult(
+        "matched",
+        f"Envelope peaks match ({matched_points:,}/{total_points:,} representative points at 0.004/0.020 s).",
+        matched_points,
+        total_points,
+    )
 
 
 def make_issue(

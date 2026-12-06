@@ -1,5 +1,6 @@
 import base64
 import gzip
+from hashlib import sha256
 import json
 from io import BytesIO
 from pathlib import Path
@@ -7,6 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 import pandas as pd
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from ic_heatmaps import HEATMAP_COLOR_GOVERNING, HEATMAP_COLOR_LARGEST_EXCESS, HEATMAP_OUTLINE_WIDTH
@@ -81,6 +83,41 @@ def _run_peak_csv(*, fault_mapping: bool = True) -> bytes:
     return gzip.compress(rows.to_csv(index=False).encode("utf-8"))
 
 
+def _matched_peak_project_files() -> dict[str, bytes]:
+    files = _project_files()
+    peaks = pd.read_csv(BytesIO(gzip.decompress(_run_peak_csv())))
+    governing = peaks.loc[0]
+    for filename, sfo_column, tov_column in (
+        ("LGp.csv", "LG_SFO_kV_peak", "LG_TOV_kV_peak"),
+        ("LLp.csv", "LL_SFO_kV_peak", "LL_TOV_kV_peak"),
+    ):
+        template = pd.read_csv(BytesIO(files[filename])).iloc[0].to_dict()
+        rows = []
+        for rank_s, peak_column in ((0.004, sfo_column), (0.020, tov_column)):
+            row = dict(template)
+            value = float(governing[peak_column])
+            row.update(
+                {
+                    "Time (s)": rank_s,
+                    "Max_A": value,
+                    "Max_B": value - 2,
+                    "Max_C": value - 4,
+                    "Max_all": value,
+                    "Case": governing["Case"],
+                    "Run": int(governing["Run"]),
+                    "Fault_type": governing["Fault_type"],
+                    "MM_name_all": governing["MM_ID"],
+                    "MM_name_A": governing["MM_ID"],
+                    "MM_name_B": governing["MM_ID"],
+                    "MM_name_C": governing["MM_ID"],
+                }
+            )
+            rows.append(row)
+        files[filename] = pd.DataFrame(rows).to_csv(index=False).encode("utf-8")
+    files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv()
+    return files
+
+
 def _project_zip_for_cases(cases: list[str]) -> bytes:
     files = _project_files()
     for filename in ("LGp.csv", "LLp.csv"):
@@ -124,7 +161,12 @@ def _heatmap_tooltip_project_files(
     peak_rows = []
     for case, values_by_mm in case_peaks.items():
         for mm_id, peak in values_by_mm.items():
-            for index, voltage in ((0.0, 40.0), (0.02, peak), (0.04, 30.0)):
+            if run_resolved:
+                representative_peak = peak if peak is not None else 50.0
+                samples = ((0.004, representative_peak), (0.020, representative_peak))
+            else:
+                samples = ((0.0, 40.0), (0.02, peak), (0.04, 30.0))
+            for index, voltage in samples:
                 envelope_rows.append(
                     {
                         "Time (s)": index,
@@ -186,6 +228,192 @@ def _run_app_with_uploads(files: list[tuple[str, bytes, str]], timeout: float = 
     for filename, content, mime_type in files:
         uploader.upload(filename, content, mime_type)
     return at.run(timeout=timeout)
+
+
+def _export_manifest(files: dict[str, bytes]) -> bytes:
+    roles = {
+        "lg": "LGp.csv",
+        "ll": "LLp.csv",
+        "run_peaks": "RunEnvelopePeaks.csv.gz",
+    }
+    entries = {
+        role: {"name": filename, "sha256": sha256(files[filename]).hexdigest()}
+        for role, filename in roles.items()
+        if filename in files
+    }
+    return json.dumps({"schema_version": 1, "files": entries}).encode("utf-8")
+
+
+def test_manifest_verified_run_peaks_are_used_and_verified_status_is_shown():
+    files = _project_files()
+    files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv()
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
+    uploads = [
+        (filename, content, "application/json" if filename.endswith(".json") else "application/octet-stream")
+        for filename, content in files.items()
+    ]
+
+    at = _run_app_with_uploads(uploads, timeout=30)
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert not at.warning
+    assert not at.success
+    y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert "Run" in y_axis.options
+    assert "Actual limit: 1/3 · Safety threshold: 2/3" in _app_heatmap_tooltips(at)[0][0]
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run(timeout=30)
+    assert any("Export manifest verified" in item.value for item in at.caption)
+
+
+def test_numeric_peak_match_status_is_only_in_validation_and_has_no_success_banner():
+    files = _matched_peak_project_files()
+    at = _run_app_with_uploads(
+        [("matching-project.zip", _project_zip(files), "application/zip")],
+        timeout=30,
+    )
+
+    assert not at.exception
+    assert not at.warning
+    assert not at.success
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run(timeout=30)
+    status_lines = [item.value for item in at.caption]
+    assert any("Envelope peaks match (4/4 representative points" in line for line in status_lines)
+    assert any("Export provenance remains unverified" in line for line in status_lines)
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert "Run" in y_axis.options
+    assert not at.warning
+    assert not at.success
+
+
+def test_peak_mismatch_warns_above_tabs_and_falls_back_to_representative_heatmaps():
+    files = _matched_peak_project_files()
+    stale = pd.read_csv(BytesIO(gzip.decompress(files["RunEnvelopePeaks.csv.gz"])))
+    stale.loc[0, "LL_TOV_kV_peak"] = 90.0
+    files["RunEnvelopePeaks.csv.gz"] = gzip.compress(stale.to_csv(index=False).encode("utf-8"))
+    at = _run_app_with_uploads(
+        [("stale-bundle.zip", _project_zip(files), "application/zip")],
+        timeout=30,
+    )
+
+    assert not at.exception
+    assert [item.value for item in at.warning] == [
+        "Run peaks don’t match the LG/LL envelopes. Run-level heatmaps are off."
+    ]
+    assert not at.success
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert [item.value for item in at.warning] == [
+        "Run peaks don’t match the LG/LL envelopes. Run-level heatmaps are off."
+    ]
+    y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert "Run" not in y_axis.options
+    assert len(at.get("plotly_chart")) == 1
+    assert any(item.label == "Changeover (ms)" for item in at.number_input)
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run(timeout=30)
+    assert [item.value for item in at.warning] == [
+        "Run peaks don’t match the LG/LL envelopes. Run-level heatmaps are off."
+    ]
+    assert any("1 of 4 representative points differ" in item.value for item in at.caption)
+
+
+def test_invalid_manifest_warning_is_global_and_representative_mode_remains_available():
+    files = _matched_peak_project_files()
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
+    ll = pd.read_csv(BytesIO(files["LLp.csv"]))
+    ll.loc[0, "Max_all"] += 1.0
+    ll.loc[0, "Max_A"] = ll.loc[0, "Max_all"]
+    files["LLp.csv"] = ll.to_csv(index=False).encode("utf-8")
+    at = _run_app_with_uploads(
+        [("mixed-bundle.zip", _project_zip(files), "application/zip")],
+        timeout=30,
+    )
+
+    assert not at.exception
+    assert len(at.warning) == 1
+    assert "export manifest is invalid or ambiguous" in at.warning[0].value.lower()
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    assert not at.exception
+    assert len(at.warning) == 1
+    axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert "Run" not in axis.options
+    assert any(item.label == "Changeover (ms)" for item in at.number_input)
+
+
+def test_unusable_supplied_run_peaks_warns_on_initial_and_other_tabs():
+    files = _project_files()
+    files["RunEnvelopePeaks.csv.gz"] = gzip.compress(b"Case,Run\nCase 1,1\n")
+    at = _run_app_with_uploads(
+        [("unusable-peaks.zip", _project_zip(files), "application/zip")],
+        timeout=30,
+    )
+
+    assert not at.exception
+    assert len(at.warning) == 1
+    warning = at.warning[0].value
+    assert "Run peaks are unusable" in warning
+    assert "Missing required columns" in warning
+    assert "Run-level heatmaps are off" in warning
+    assert not at.success
+
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    assert not at.exception
+    assert [item.value for item in at.warning] == [warning]
+    y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+    assert "Run" not in y_axis.options
+    assert any(item.label == "Changeover (ms)" for item in at.number_input)
+    assert not at.success
+
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run(timeout=30)
+    assert not at.exception
+    assert [item.value for item in at.warning] == [warning]
+    assert any("Run peaks are unusable: Missing required columns" in item.value for item in at.caption)
+    assert not at.success
+
+
+def test_duplicate_source_candidates_are_distinguishable_and_can_select_manifest_match():
+    files = _project_files()
+    files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv()
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
+    alternate_lg = pd.read_csv(BytesIO(files["LGp.csv"]))
+    alternate_lg = alternate_lg.assign(Max_A=121.0, Max_B=120.0, Max_C=119.0, Max_all=121.0)
+    archive_bytes = BytesIO()
+    with ZipFile(archive_bytes, "w", ZIP_DEFLATED) as project:
+        project.writestr("Project/LGp.csv", files["LGp.csv"])
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            project.writestr("Project/LGp.csv", alternate_lg.to_csv(index=False).encode("utf-8"))
+        for filename, content in files.items():
+            if filename != "LGp.csv":
+                project.writestr(f"Project/{filename}", content)
+
+    at = _run_app_with_uploads(
+        [("duplicate-source.zip", archive_bytes.getvalue(), "application/zip")],
+        timeout=30,
+    )
+    source_selector = next(item for item in at.get("selectbox") if item.key == "source_lg")
+    matching_choice = next(option for option in source_selector.options if "candidate 1" in option)
+    source_selector.select(matching_choice).run(timeout=30)
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert not at.warning
+    assert not at.success
+    assert "Actual limit: 1/3 · Safety threshold: 2/3" in _app_heatmap_tooltips(at)[0][0]
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run(timeout=30)
+    assert any("Export manifest verified" in item.value for item in at.caption)
 
 
 def _sa_selection_key(at: AppTest) -> str:
@@ -277,6 +505,8 @@ def test_ic_heatmaps_tab_reuses_case_mm_controls_and_hides_unrelated_sidebar_set
     assert at.session_state["selected_cases"] == ["Case 1"]
     assert at.session_state["selected_mms"] == ["MM_A"]
     assert at.session_state["ic_heatmap_measurement"] == "LL"
+    assert not at.warning
+    assert not at.success
     selectors = next(item for item in at.get("expander") if item.label == "Cases and MM points")
     assert not selectors.proto.expanded
     assert any("Selected: 1/1 cases" in item.value and "1/1 MM points" in item.value for item in at.caption)
@@ -670,6 +900,7 @@ def test_fault_type_is_not_offered_as_a_heatmap_axis_and_legacy_state_resets():
 def test_run_peak_upload_enables_run_and_fault_axes_and_uses_fixed_rank_point():
     files = _project_files()
     files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv()
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
     at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
     at.session_state["primary_tabs"] = "IC Heatmaps"
     at.run(timeout=30)
@@ -699,6 +930,7 @@ def test_run_peak_upload_enables_run_and_fault_axes_and_uses_fixed_rank_point():
 def test_run_peak_fault_axis_is_hidden_without_fault_mapping():
     files = _project_files()
     files["RunEnvelopePeaks.csv.gz"] = _run_peak_csv(fault_mapping=False)
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
     at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
     at.session_state["primary_tabs"] = "IC Heatmaps"
     at.run(timeout=30)
@@ -818,6 +1050,7 @@ def test_missing_run_peak_case_mm_pair_is_not_counted_as_a_run_observation():
     peaks = pd.read_csv(BytesIO(gzip.decompress(_run_peak_csv())))
     peaks["Case"] = "Other case"
     files["RunEnvelopePeaks.csv.gz"] = gzip.compress(peaks.to_csv(index=False).encode("utf-8"))
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
     at = _run_app_with_uploads([("project.zip", _project_zip(files), "application/zip")])
     at.session_state["primary_tabs"] = "IC Heatmaps"
     at.run(timeout=30)

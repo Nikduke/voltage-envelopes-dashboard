@@ -380,6 +380,7 @@ def export_ic_heatmap_charts_zip(
     voltage: float,
     measurement: str,
     withstand: str,
+    provenance_note: str = "",
 ) -> bytes:
     """Render only the displayed IC heatmaps, splitting oversized matrices."""
     output = BytesIO()
@@ -414,4 +415,6 @@ def export_ic_heatmap_charts_zip(
                     right_margin=int(figure.layout.margin.r),
                 )
                 archive.writestr(f"{filename}.png", image_bytes)
+        if provenance_note:
+            archive.writestr("ExportProvenance.txt", f"{provenance_note.strip()}\n")
     return output.getvalue()

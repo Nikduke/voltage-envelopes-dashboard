@@ -1,5 +1,25 @@
 # Changelog and deferred work
 
+## 2026-12-06 — simplify representative peak matching
+
+- Normalize and verify Case/Run/MM key uniqueness once at the loader boundary, including collisions exposed by identity normalization.
+- Match the fixed LG/LL ranks with one indexed lookup of the validated peak table, avoiding the prior full-table copy and repeated key/value normalization. Remove the unused manifest verification flag.
+- Verify the real 07 bundle at 4,264/4,264 points and record an isolated comparison timing plus full-suite results in [VALIDATION.md](VALIDATION.md).
+
+## 2026-12-06 — match run peaks to representative envelopes
+
+- Keep exact manifest verification as the strongest bundle check. If the manifest is absent or verifies LG/LL but not the selected gzip, compare all finite LG/LL `Max_all` points at 0.004 s and 0.020 s with their Case/Run/MM SFO/TOV peaks using the exporter’s 0.1 kV rounding.
+- Enable run-resolved heatmaps only when all four measurement/rank groups and every eligible representative point match. A numeric match stays distinct from exact export-manifest provenance; invalid manifests, mismatched base CSVs, incomplete coverage and mismatched values keep representative heatmaps available.
+- Put one concise failure warning above the view tabs and the detailed result/count in Data & references → Validation. No gzip keeps the normal CSV-only workflow without a failure banner.
+- Record the independent match result in heatmap workbook metadata and the chart-ZIP provenance sidecar. See [VALIDATION.md](VALIDATION.md) for the real 07 bundle result and load overhead.
+
+## 2026-12-06 — verify Envelope export bundles
+
+- Discover optional `EnvelopeExportManifest.json` in ZIP and individual uploads; strictly validate schema v1 and exact SHA-256 bytes for selected LG/LL/optional run-peaks sources.
+- When a present manifest is invalid, ambiguous or mismatched, warn and disable companion-derived Run/Fault heatmaps while keeping valid representative-envelope views available. Without a manifest, keep the previous workflow and label provenance unverified.
+- Add provenance status to the IC Heatmaps page and results workbook metadata, and include `ExportProvenance.txt` in heatmap chart ZIPs without changing PNG layout or content.
+- Add tests for exact ZIP/individual matches, stale and mixed files, malformed/duplicate manifests, duplicate candidates, CSV-only and no-manifest compatibility, and the synthetic LL/SDPF `1/3` versus `0/3` stale-gzip example. See [VALIDATION.md](VALIDATION.md) for results.
+
 ## 2026-12-06 — centralize IC threshold tolerance
 
 - Define the existing `1e-9 kV` tolerance once in `limits.py` and use it in All envelopes, merged-envelope heatmaps and run-resolved heatmaps.
