@@ -17,10 +17,12 @@ from ic_heatmaps import (
     HEATMAP_COLOR_ACTUAL_HIGH,
     HEATMAP_COLOR_ACTUAL_LOW,
     HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_LARGEST_EXCESS,
     HEATMAP_COLOR_NO_DATA,
     HEATMAP_COLOR_NO_EXCEEDANCE,
     HEATMAP_COLOR_SAFETY_HIGH,
     HEATMAP_COLOR_SAFETY_LOW,
+    HEATMAP_OUTLINE_WIDTH,
     HEATMAP_VALUE_ACTUAL_BASE,
     HEATMAP_VALUE_MAX,
     HEATMAP_VALUE_NO_DATA,
@@ -324,6 +326,29 @@ def _heatmap_margins(panel: ICHeatmapPanel) -> tuple[int, int]:
     return top, HEATMAP_PAGE_BOTTOM_MARGIN
 
 
+def _heatmap_cell_outline(
+    row_index: int,
+    column_index: int,
+    *,
+    name: str,
+    colour: str,
+    dash: str,
+) -> dict[str, object]:
+    return {
+        "type": "rect",
+        "name": name,
+        "xref": "x",
+        "yref": "y",
+        "x0": column_index - 0.5,
+        "x1": column_index + 0.5,
+        "y0": row_index - 0.5,
+        "y1": row_index + 0.5,
+        "line": {"color": colour, "width": HEATMAP_OUTLINE_WIDTH, "dash": dash},
+        "fillcolor": "rgba(0,0,0,0)",
+        "layer": "above",
+    }
+
+
 def _heatmap_base_height(panel: ICHeatmapPanel) -> int:
     top, bottom = _heatmap_margins(panel)
     return top + bottom
@@ -615,20 +640,27 @@ def build_ic_heatmap_figure(
         row_count, column_count
     )
     governing_outlines = [
-        {
-            "type": "rect",
-            "name": "governing-cell",
-            "xref": "x",
-            "yref": "y",
-            "x0": column_index - 0.5,
-            "x1": column_index + 0.5,
-            "y0": row_index - 0.5,
-            "y1": row_index + 0.5,
-            "line": {"color": HEATMAP_COLOR_GOVERNING, "width": 3},
-            "fillcolor": "rgba(0,0,0,0)",
-            "layer": "above",
-        }
+        _heatmap_cell_outline(
+            row_index,
+            column_index,
+            name="governing-cell",
+            colour=HEATMAP_COLOR_GOVERNING,
+            dash="solid",
+        )
         for row_index, column_index in np.argwhere(governing_grid)
+    ]
+    largest_excess_grid = grid["Largest limit excess cell"].fillna(False).to_numpy(dtype=bool).reshape(
+        row_count, column_count
+    )
+    largest_excess_outlines = [
+        _heatmap_cell_outline(
+            row_index,
+            column_index,
+            name="largest-limit-excess-cell",
+            colour=HEATMAP_COLOR_LARGEST_EXCESS,
+            dash="dash",
+        )
+        for row_index, column_index in np.argwhere(largest_excess_grid)
     ]
 
     split_text = f" · {panel.split_by} = {panel.split_value}" if panel.split_value is not None else ""
@@ -647,7 +679,7 @@ def build_ic_heatmap_figure(
         plot_bgcolor="white",
         paper_bgcolor="white",
         showlegend=False,
-        shapes=[*group_gaps, *group_boundaries, *governing_outlines],
+        shapes=[*group_gaps, *group_boundaries, *governing_outlines, *largest_excess_outlines],
         annotations=group_annotations,
         uirevision=f"ic-heatmap|{voltage}|{withstand}|{measurement}{split_text}",
     )
@@ -669,7 +701,7 @@ def build_ic_heatmap_figure(
         tickmode="array",
         tickvals=y_values,
         ticktext=list(panel.row_labels),
-        autorange="reversed",
+        autorange=False,
         title_text=panel.y_axis or "",
         showgrid=False,
         zeroline=False,

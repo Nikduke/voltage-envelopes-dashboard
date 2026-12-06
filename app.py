@@ -29,10 +29,14 @@ from ic_heatmaps import (
     HEATMAP_COLOR_ACTUAL_HIGH,
     HEATMAP_COLOR_ACTUAL_LOW,
     HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_LARGEST_EXCESS,
+    HEATMAP_LABEL_HIGHEST_INCIDENCE,
+    HEATMAP_LABEL_LARGEST_EXCESS,
     HEATMAP_COLOR_NO_DATA,
     HEATMAP_COLOR_NO_EXCEEDANCE,
     HEATMAP_COLOR_SAFETY_HIGH,
     HEATMAP_COLOR_SAFETY_LOW,
+    HEATMAP_OUTLINE_WIDTH,
     add_missing_envelope_exclusions,
     aggregate_ic_heatmaps,
     case_name_dimensions,
@@ -787,7 +791,8 @@ def _render_ic_heatmap_legend(
     <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Safety-only incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,{HEATMAP_COLOR_SAFETY_LOW} 0%,{HEATMAP_COLOR_SAFETY_HIGH} 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
     <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Actual withstand incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,{HEATMAP_COLOR_ACTUAL_LOW} 0%,{HEATMAP_COLOR_ACTUAL_HIGH} 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
     <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:{HEATMAP_COLOR_NO_DATA};border-radius:2px"></span>No eligible data</span>
-    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;border:2px solid {HEATMAP_COLOR_GOVERNING};box-sizing:border-box;border-radius:2px"></span>Governing cell</span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;border:{HEATMAP_OUTLINE_WIDTH}px solid {HEATMAP_COLOR_GOVERNING};box-sizing:border-box;border-radius:2px"></span>{HEATMAP_LABEL_HIGHEST_INCIDENCE}</span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;border:{HEATMAP_OUTLINE_WIDTH}px dashed {HEATMAP_COLOR_LARGEST_EXCESS};box-sizing:border-box;border-radius:2px"></span>{HEATMAP_LABEL_LARGEST_EXCESS}</span>
     {percentage_note}
 </div>
         """,
@@ -1262,12 +1267,11 @@ def _render_ic_heatmaps(
     run_axis_options = ("Run", "Fault type") if run_resolved else ()
     _reconcile_heatmap_structure(dimension_names, run_axis_options)
 
+    y_options = ["None", "MM element", *dimension_names]
     if run_resolved:
-        y_options = ["None", "MM element", "Run"]
+        y_options.append("Run")
         if screening.has_fault_metadata:
             y_options.append("Fault type")
-    else:
-        y_options = ["None", "MM element", *dimension_names]
     if st.session_state["ic_heatmap_y_axis"] not in y_options:
         st.session_state["ic_heatmap_y_axis"] = "None"
     y_selected = st.session_state["ic_heatmap_y_axis"]

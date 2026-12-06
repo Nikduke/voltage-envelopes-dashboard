@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from limits import CHANGEOVER_S, ic_curve, reference_label
+from limits import CHANGEOVER_S, IC_LIMIT_TOLERANCE_KV, ic_curve, reference_label
 
 
 CHANNEL_COLUMNS = {
@@ -159,7 +159,7 @@ def _crossing_summaries(
             part_x = x[mask]
             part_difference = difference[mask]
             part_finite = finite[mask]
-            above = part_finite & (part_difference > 1e-9)
+            above = part_finite & (part_difference > IC_LIMIT_TOLERANCE_KV)
             widths = np.diff(part_x)
             left, right = part_difference[:-1], part_difference[1:]
             valid_pairs = (widths > 0) & part_finite[:-1] & part_finite[1:]

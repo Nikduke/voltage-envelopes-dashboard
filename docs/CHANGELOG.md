@@ -1,5 +1,37 @@
 # Changelog and deferred work
 
+## 2026-12-06 — centralize IC threshold tolerance
+
+- Define the existing `1e-9 kV` tolerance once in `limits.py` and use it in All envelopes, merged-envelope heatmaps and run-resolved heatmaps.
+- Preserve each comparison's strict `>` operator and operand order. Boundary regressions cover the exact limit, one tolerance and values beyond it for both withstand and safety thresholds.
+- Compared the complete 66 kV LL/SDPF screening and All-envelopes outputs on `07_Test_data` before and after; row counts and output digests match exactly. No performance change is claimed.
+- Record the completed 07 browser acceptance in [VALIDATION.md](VALIDATION.md): approximate title-to-cell and cell-to-tick gaps, Case-token C and coincident marker were checked. The pixel gaps are visual measurements, not timing results.
+
+## 2026-12-06 — current performance and maintainability audit
+
+- Re-benchmarked the actual 07 project across startup, upload, heatmap and All-envelope reruns, screening, and 2× chart exports; documented the cache-memory boundary and measured risks.
+- Recorded proposals for actual-server memory measurement, run-peaks screening, All-envelope browser profiling, the shared threshold tolerance and test-only dependency separation. No application behavior or source code changed for this audit.
+- See [PERFORMANCE.md](PERFORMANCE.md), [OPTIMISATION_AUDIT_2026-11-06.md](OPTIMISATION_AUDIT_2026-11-06.md) and [VALIDATION.md](VALIDATION.md).
+
+## 2026-12-06 — render downloaded charts at 2×
+
+- Render Summary and All envelopes PNGs from their existing 1800 × 1050 logical figures at Kaleido scale 2, producing 3600 × 2100 px images without resizing the figure layout.
+- Render IC heatmap panels at the same scale, including scaled footer typography, markers, gradients, spacing and wrapped notes. Keep the existing logical pagination and on-page charts unchanged.
+- Keep PNG generation on demand and verify dimensions from the downloaded ZIPs.
+
+## 2026-12-06 — restore Case-token Y choices in run-resolved heatmaps
+
+- Offer detected case-name token dimensions on the Y axis in both merged-envelope and run-peaks modes. Run and conditionally available Fault type choices remain available in run-peaks mode.
+- Preserve one control per token: if a token already selected on X, Group X by, or Split by is moved to Y, Y takes precedence and the conflicting control resets to its default.
+- Keep the existing denominator semantics: eligible Case × MM envelopes in merged mode and eligible run/MM observations in run-peaks mode.
+- See [VALIDATION.md](VALIDATION.md) for AppTest results and checked 07-test-data cell counts.
+
+## 2026-12-06 — distinguish incidence and largest-excess heatmap cells
+
+- Keep the deep-blue outline for the highest incidence cell(s), and add a bright-red dashed outline for the largest voltage excess in kV. When actual-limit breaches exist, the dashed marker selects the largest actual-limit excess; otherwise, it selects the largest safety-only excess. It uses the same cell bounds and stroke width as the blue outline and is drawn over it, leaving blue visible through the dash gaps.
+- Add both marker keys to the page and downloaded-chart legends. Tests cover separate and coincident markers, shared bounds and stroke width, drawing order, and the safety-only fallback.
+- Set the reversed Y range explicitly and disable Plotly auto-ranging to prevent an additional axis reversal/expansion. Later browser acceptance on 07 data checked the on-page spacing and markers; see [VALIDATION.md](VALIDATION.md) for approximate visual measurements and remaining viewport limits.
+
 ## 2026-12-06 — restore governing-cell cue and align heatmap margins
 
 - Draw the existing governing-cell selection as a deep-blue outline on the webpage and include its key in both legends. The highest actual-withstand incidence governs; when no actual breach exists, the highest safety-threshold incidence governs. Equally ranked cells remain outlined.
@@ -10,7 +42,7 @@
 
 - Audit confirmed that every Y-axis and both heatmap source modes already use one aggregation and figure-building path. The ranked-curve and run-peaks screeners remain separate only to respect their different input contracts.
 - Centralize heatmap status colors, incidence scale values and the cell-percentage display rule so the plot and both legends cannot drift independently. Share figure sizing rules with paginated chart exports.
-- Keep Case labels horizontal whenever the allocated column width fits; rotate them only when labels exceed the available width. Derive figure height from the row count and plot margins instead of reserving an unexplained base height. This removes the unnecessary angled labels and cuts the blank band below the 40-row matrix by 132 px in the 07 test project.
+- Keep Case labels horizontal whenever the allocated column width fits; rotate them only when labels exceed the available width. Derive figure height from the row count and shared margins. The previous claim that this alone removed the browser-page blank band was not verified and has been withdrawn; see [VALIDATION.md](VALIDATION.md) for the distinction between serialized Plotly specs, static PNG rendering, and browser verification.
 - Rendered the supplied 07 data at 66 kV, LL/SDPF (40 MM rows × 16 Cases): the same fixed gradient visibly differentiated 22%, 34% and 46% safety incidence, and the plotted x-axis labels were horizontal. Actual incidences in this sample are only 2% or 4%, so those red shades are necessarily close on the fixed linear 0–100% scale; the cell text preserves the exact values. See [VALIDATION.md](VALIDATION.md).
 
 ## 2026-12-05 — make IC Heatmap hovers concise and traceable

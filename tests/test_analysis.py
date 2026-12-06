@@ -6,7 +6,7 @@ import pytest
 
 from analysis import available_cases, available_mms, crossing_summaries, crossing_summary, select_curves, summary_envelope
 from data_loader import discover_sources, load_project_data
-from limits import CHANGEOVER_S, SAFETY_FACTOR, ic_curve, ic_values
+from limits import CHANGEOVER_S, IC_LIMIT_TOLERANCE_KV, SAFETY_FACTOR, ic_curve, ic_values
 
 
 def test_ic_calculation_and_exact_changeover():
@@ -120,6 +120,22 @@ def test_crossing_summary_lists_unique_violating_run_and_fault_pairs():
     rows = crossing_summary(selected, mm, "LG", "Withstand")
 
     assert rows.loc[0, "Runs with exceedance"] == "1 (AG), 3 (ABG)"
+
+
+def test_crossing_summary_uses_shared_strict_ic_tolerance():
+    mm = pd.DataFrame(
+        [{"Group": "MM_A", "SIWL_LG": IC_LIMIT_TOLERANCE_KV, "SDPF_LG": IC_LIMIT_TOLERANCE_KV / np.sqrt(2)}]
+    )
+    selected = pd.DataFrame(
+        [
+            {"Case": "C1", "MM_ID": "MM_A", "Index_s": index / 1000, "Voltage_kV_peak": IC_LIMIT_TOLERANCE_KV + offset}
+            for index, offset in enumerate((0.0, IC_LIMIT_TOLERANCE_KV, 2 * IC_LIMIT_TOLERANCE_KV), start=1)
+        ]
+    )
+
+    result = crossing_summary(selected, mm, "LG", "Withstand").iloc[0]
+
+    assert result["Ranked samples above reference"] == 1
 
 
 def test_crossing_summary_splits_sfo_and_tov_at_the_changeover():

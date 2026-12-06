@@ -8,6 +8,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 import pandas as pd
 from streamlit.testing.v1 import AppTest
+
+from ic_heatmaps import HEATMAP_COLOR_GOVERNING, HEATMAP_COLOR_LARGEST_EXCESS, HEATMAP_OUTLINE_WIDTH
 from selection_state import selection_after_click
 
 
@@ -285,18 +287,31 @@ def test_ic_heatmaps_tab_reuses_case_mm_controls_and_hides_unrelated_sidebar_set
     assert len(at.get("plotly_chart")) == 1
     heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
     assert any(trace.get("type") == "heatmap" for trace in heatmap["data"])
+    assert heatmap["layout"]["yaxis"]["autorange"] is False
+    assert heatmap["layout"]["yaxis"]["range"] == [0.5, -0.5]
     assert any(
         shape.get("name") == "governing-cell"
-        and shape.get("line", {}).get("color") == "#1D4ED8"
+        and shape.get("line", {}).get("color") == HEATMAP_COLOR_GOVERNING
+        and shape.get("line", {}).get("width") == HEATMAP_OUTLINE_WIDTH
+        and shape.get("line", {}).get("dash") == "solid"
+        for shape in heatmap["layout"].get("shapes", [])
+    )
+    assert any(
+        shape.get("name") == "largest-limit-excess-cell"
+        and shape.get("line", {}).get("color") == HEATMAP_COLOR_LARGEST_EXCESS
+        and shape.get("line", {}).get("width") == HEATMAP_OUTLINE_WIDTH
+        and shape.get("line", {}).get("dash") == "dash"
         for shape in heatmap["layout"].get("shapes", [])
     )
     legend = " ".join(item.value for item in at.markdown)
     assert 'aria-label="IC heatmap legend"' in legend
-    assert all(label in legend for label in ("No exceedance", "Safety-only incidence", "Actual withstand incidence", "No eligible data", "Governing cell"))
+    assert all(label in legend for label in ("No exceedance", "Safety-only incidence", "Actual withstand incidence", "No eligible data", "Highest incidence", "Largest limit excess"))
     assert legend.count(">0%</span>") == 2
     assert legend.count(">100%</span>") == 2
     assert "linear-gradient(90deg,#FCE8A8 0%,#E3A622 100%)" in legend
     assert "linear-gradient(90deg,#F2B8B5 0%,#C62828 100%)" in legend
+    assert f"border:{HEATMAP_OUTLINE_WIDTH}px solid {HEATMAP_COLOR_GOVERNING}" in legend
+    assert f"border:{HEATMAP_OUTLINE_WIDTH}px dashed {HEATMAP_COLOR_LARGEST_EXCESS}" in legend
     assert "Percentages:" not in legend
     assert not any("Assessment:" in item.value or "Displayed split panels:" in item.value for item in at.caption)
     elements = list(_descendants(at.main))
@@ -665,11 +680,17 @@ def test_run_peak_upload_enables_run_and_fault_axes_and_uses_fixed_rank_point():
     y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
     assert {"Run", "Fault type", "MM element", "None"}.issubset(set(y_axis.options))
 
-    y_axis.set_value("Fault type").run(timeout=30)
-    assert not at.exception
-    assert at.session_state["ic_heatmap_y_axis"] == "Fault type"
-    heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
-    assert any(trace.get("mode") == "text" for trace in heatmap["data"])
+    for axis in ("MM element", "Run", "Fault type"):
+        at.session_state["ic_heatmap_y_axis"] = axis
+        at.run(timeout=30)
+        assert not at.exception
+        assert at.session_state["ic_heatmap_y_axis"] == axis
+        figure = json.loads(at.get("plotly_chart")[0].proto.spec)
+        heatmap = next(trace for trace in figure["data"] if trace.get("type") == "heatmap")
+        assert figure["layout"]["yaxis"]["autorange"] is False
+        assert figure["layout"]["yaxis"]["range"] == [len(heatmap["y"]) - 0.5, -0.5]
+        if axis == "Fault type":
+            assert any(trace.get("mode") == "text" for trace in figure["data"])
     legend = " ".join(item.value for item in at.markdown)
     assert "denominator: eligible run/MM observations" in legend
     assert "eligible Case × MM envelopes" not in legend
@@ -750,6 +771,48 @@ def test_ic_heatmap_hover_counts_and_governing_observation_in_both_source_modes(
         assert "Actual limit:" not in no_data and "Safety threshold:" not in no_data
 
 
+def test_case_name_tokens_can_move_to_y_and_pool_correct_counts_in_both_modes():
+    for run_resolved in (False, True):
+        files = _heatmap_tooltip_project_files(run_resolved=run_resolved)
+        at = _run_app_with_uploads(
+            [("case-token-fixture.zip", _project_zip(files), "application/zip")],
+            timeout=30,
+        )
+        at.session_state["primary_tabs"] = "IC Heatmaps"
+        at.run(timeout=30)
+        y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
+        assert {"C", "F"}.issubset(set(y_axis.options))
+        if run_resolved:
+            assert "Run" in y_axis.options
+            assert "Fault type" not in y_axis.options
+
+        # Moving C from X to Y keeps the one-token-per-control rule: Y wins,
+        # and the now-conflicting X selection returns to Case.
+        at.session_state["ic_heatmap_x_axis"] = "C"
+        at.run(timeout=30)
+        assert at.session_state["ic_heatmap_x_axis"] == "C"
+        at.session_state["ic_heatmap_y_axis"] = "C"
+        at.run(timeout=30)
+        assert at.session_state["ic_heatmap_y_axis"] == "C"
+        assert at.session_state["ic_heatmap_x_axis"] == "Case"
+
+        at.session_state["ic_heatmap_x_axis"] = "F"
+        at.run(timeout=30)
+        assert not at.exception
+        figure = json.loads(at.get("plotly_chart")[0].proto.spec)
+        heatmap = next(trace for trace in figure["data"] if trace.get("type") == "heatmap")
+        assert figure["layout"]["yaxis"]["ticktext"] == ["C1", "C2", "C3"]
+        assert figure["layout"]["xaxis"]["ticktext"] == ["F01", "F02"]
+        cell_tooltip = _app_heatmap_tooltips(at)[0][0]
+        denominator = 9 if run_resolved else 3
+        assert f"Actual limit: 1/{denominator} · Safety threshold: 2/{denominator}" in cell_tooltip
+        assert "Case token C: C1" in cell_tooltip
+        assert "Case token F: F01" in cell_tooltip
+        assert f"denominator: {'eligible run/MM observations' if run_resolved else 'eligible Case × MM envelopes'}" in " ".join(
+            item.value for item in at.markdown
+        )
+
+
 def test_missing_run_peak_case_mm_pair_is_not_counted_as_a_run_observation():
     files = _project_files()
     peaks = pd.read_csv(BytesIO(gzip.decompress(_run_peak_csv())))
@@ -779,6 +842,9 @@ def test_mm_case_heatmap_shows_group_headers_without_percentages():
     at.run(timeout=30)
     assert not at.exception
     heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
+    plotted_heatmap = next(trace for trace in heatmap["data"] if trace.get("type") == "heatmap")
+    assert heatmap["layout"]["yaxis"]["autorange"] is False
+    assert heatmap["layout"]["yaxis"]["range"] == [len(plotted_heatmap["y"]) - 0.5, -0.5]
     assert [item["text"] for item in heatmap["layout"]["annotations"]] == ["C1", "C3", "C4"]
     assert not any(trace.get("mode") == "text" for trace in heatmap["data"])
 

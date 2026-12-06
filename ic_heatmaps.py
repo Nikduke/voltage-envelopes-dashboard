@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from limits import SAFETY_FACTOR, ic_screening_limits
+from limits import IC_LIMIT_TOLERANCE_KV, SAFETY_FACTOR, ic_screening_limits
 
 
 UNCLASSIFIED_FAULT = "Unclassified"
@@ -30,6 +30,10 @@ HEATMAP_COLOR_SAFETY_HIGH = "#E3A622"
 HEATMAP_COLOR_ACTUAL_LOW = "#F2B8B5"
 HEATMAP_COLOR_ACTUAL_HIGH = "#C62828"
 HEATMAP_COLOR_GOVERNING = "#1D4ED8"
+HEATMAP_COLOR_LARGEST_EXCESS = "#FF0000"
+HEATMAP_OUTLINE_WIDTH = 3
+HEATMAP_LABEL_HIGHEST_INCIDENCE = "Highest incidence"
+HEATMAP_LABEL_LARGEST_EXCESS = "Largest limit excess"
 
 SCREENING_COLUMNS = [
     "Measurement", "Withstand type", "Case", "MM_ID", "Un", "Run", "Assessed samples",
@@ -264,8 +268,8 @@ def screen_ic_envelopes(
         withstand_value = float(limit["Withstand_kV_peak"])
         safety_value = float(limit["Safety_threshold_kV_peak"])
         sample_voltages = samples["_screen_voltage"].to_numpy(dtype=float)
-        actual_mask = sample_voltages > withstand_value + 1e-9
-        safety_mask = sample_voltages > safety_value + 1e-9
+        actual_mask = sample_voltages > withstand_value + IC_LIMIT_TOLERANCE_KV
+        safety_mask = sample_voltages > safety_value + IC_LIMIT_TOLERANCE_KV
         actual_faults = _ordered_unique(samples.loc[actual_mask, "_fault_label"])
         safety_faults = _ordered_unique(samples.loc[safety_mask, "_fault_label"])
         actual_runs = _ordered_runs(samples.loc[actual_mask, "Run"])
@@ -411,8 +415,8 @@ def screen_run_peak_data(
         voltage = float(value)
         withstand_value = float(limit["Withstand_kV_peak"])
         safety_value = float(limit["Safety_threshold_kV_peak"])
-        actual = voltage > withstand_value + 1e-9
-        safety = voltage > safety_value + 1e-9
+        actual = voltage > withstand_value + IC_LIMIT_TOLERANCE_KV
+        safety = voltage > safety_value + IC_LIMIT_TOLERANCE_KV
         actual_faults = (fault_type,) if actual else ()
         safety_faults = (fault_type,) if safety else ()
         eligible_records.append(
@@ -714,6 +718,8 @@ def aggregate_ic_heatmaps(
         grid[eligible_column] = 0
         grid["Actual withstand exceedances"] = 0
         grid["Safety-threshold exceedances"] = 0
+        grid["_actual_limit_excess_kv"] = np.nan
+        grid["_safety_limit_excess_kv"] = np.nan
 
         if not eligible_panel.empty:
             if y_axis is None:
@@ -736,8 +742,32 @@ def aggregate_ic_heatmaps(
                     eligible_column,
                     "Actual withstand exceedances",
                     "Safety-threshold exceedances",
+                    "_actual_limit_excess_kv",
+                    "_safety_limit_excess_kv",
                 ]
             ).merge(counts, on=["row_index", "column_index"], how="left")
+            actual_exceeded = eligible_panel["Actual withstand exceeded"].fillna(False).to_numpy(dtype=bool)
+            safety_exceeded = eligible_panel["Safety threshold exceeded"].fillna(False).to_numpy(dtype=bool)
+            voltage = eligible_panel["Envelope voltage (kV peak)"].to_numpy(dtype=float)
+            eligible_panel["_actual_limit_excess_kv"] = np.where(
+                actual_exceeded,
+                voltage - eligible_panel["Withstand reference (kV peak)"].to_numpy(dtype=float),
+                np.nan,
+            )
+            eligible_panel["_safety_limit_excess_kv"] = np.where(
+                safety_exceeded & ~actual_exceeded,
+                voltage - eligible_panel["Safety threshold (kV peak)"].to_numpy(dtype=float),
+                np.nan,
+            )
+            excesses = (
+                eligible_panel.groupby(["row_index", "column_index"], sort=False)
+                .agg(
+                    _actual_limit_excess_kv=("_actual_limit_excess_kv", "max"),
+                    _safety_limit_excess_kv=("_safety_limit_excess_kv", "max"),
+                )
+                .reset_index()
+            )
+            grid = grid.merge(excesses, on=["row_index", "column_index"], how="left")
 
         for column in (
             eligible_column,
@@ -815,6 +845,7 @@ def aggregate_ic_heatmaps(
                 grid[column] = pd.NA
 
         grid["Governing cell"] = False
+        grid["Largest limit excess cell"] = False
         denominator = grid[eligible_column].to_numpy(dtype=int)
         actual_count = grid["Actual withstand exceedances"].to_numpy(dtype=int)
         safety_count = grid["Safety-threshold exceedances"].to_numpy(dtype=int)
@@ -873,20 +904,40 @@ def aggregate_ic_heatmaps(
         )
     else:
         has_safety = all_cells["Safety-threshold exceedances"].gt(0)
-        if not has_safety.any():
-            return panels
-        candidates = all_cells.loc[has_safety, "Safety threshold (%)"]
-        governing_value = float(candidates.max())
-        governing_mask = has_safety & np.isclose(
-            all_cells["Safety threshold (%)"].to_numpy(dtype=float),
-            governing_value,
+        if has_safety.any():
+            candidates = all_cells.loc[has_safety, "Safety threshold (%)"]
+            governing_value = float(candidates.max())
+            governing_mask = has_safety & np.isclose(
+                all_cells["Safety threshold (%)"].to_numpy(dtype=float),
+                governing_value,
+                rtol=0.0,
+                atol=1e-12,
+                equal_nan=False,
+            )
+        else:
+            governing_mask = pd.Series(False, index=all_cells.index)
+    actual_excess = all_cells["_actual_limit_excess_kv"]
+    if actual_excess.notna().any():
+        excess_values = actual_excess.to_numpy(dtype=float)
+    else:
+        excess_values = all_cells["_safety_limit_excess_kv"].to_numpy(dtype=float)
+    has_excess = np.isfinite(excess_values)
+    if has_excess.any():
+        largest_excess = float(excess_values[has_excess].max())
+        largest_excess_mask = has_excess & np.isclose(
+            excess_values,
+            largest_excess,
             rtol=0.0,
             atol=1e-12,
-            equal_nan=False,
         )
+    else:
+        largest_excess_mask = np.zeros(len(all_cells), dtype=bool)
     offset = 0
     for panel in panels:
         end = offset + len(panel.cells)
         panel.cells.loc[:, "Governing cell"] = governing_mask.iloc[offset:end].to_numpy()
+        panel.cells.loc[:, "Largest limit excess cell"] = largest_excess_mask[offset:end]
+        panel.cells.pop("_actual_limit_excess_kv")
+        panel.cells.pop("_safety_limit_excess_kv")
         offset = end
     return panels

@@ -13,6 +13,7 @@ from chart_exports import (
     REPORT_LEGEND_TOP_OFFSET,
     REPORT_PNG_HEIGHT,
     REPORT_PNG_WIDTH,
+    PNG_EXPORT_SCALE,
     export_report_charts_zip,
     prepare_report_figure,
 )
@@ -406,4 +407,7 @@ def test_report_chart_zip_contains_two_fixed_size_pngs():
         for name in archive.namelist():
             image = archive.read(name)
             assert image[:8] == b"\x89PNG\r\n\x1a\n"
-            assert unpack(">II", image[16:24]) == (REPORT_PNG_WIDTH, REPORT_PNG_HEIGHT)
+            assert unpack(">II", image[16:24]) == (
+                REPORT_PNG_WIDTH * PNG_EXPORT_SCALE,
+                REPORT_PNG_HEIGHT * PNG_EXPORT_SCALE,
+            )

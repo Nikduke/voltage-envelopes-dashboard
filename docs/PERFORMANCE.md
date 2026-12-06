@@ -138,3 +138,26 @@ The standalone exporter was checked against the supplied copied PNI `.state` cac
 Using the supplied `07_Test_data` files and `08_Run_Envelope_Peak_Exporter/RunEnvelopePeaks.csv.gz`, the app loaded 53,300 peak rows. At 66 kV, LL/SDPF selected 40 MM points across 16 cases: 32,000 eligible run/MM observations, or 2,000 per case when Y is pooled. The real-data AppTest uploaded the 3,367,300-byte ZIP, rendered the heatmap without app exceptions, kept LL as the default, and offered Run and Fault type Y axes. Five same-session reruns with Y=Run took a median 1.735 s (range 1.680–1.864 s). This is Python/Streamlit AppTest time and excludes browser paint and hosted transfer.
 
 The on-demand chart ZIP rendered in 2.433 s and contained a valid 53,736-byte ZIP with `66kV_SDPF_LL.png` at 1520 × 620 px. Its interpretation annotation names the denominator as eligible run/MM observations. The legacy no-peak upload was also exercised: Run/Fault axes stayed hidden and the Case-token view retained the eligible Case × MM envelope denominator. Axis changes reuse cached source screening; the remaining warm rerun time includes rebuilding and serializing the active Plotly heatmap. No additional optimization was justified by this check.
+
+## Current performance and maintainability audit — 6 December 2026
+
+The audit used all five actual `07_Test_data` files (47,912,774 bytes): 266,500 rows in each ranked CSV, the 0.11 input workbook, `SA.xlsx`, and 53,300 run-peaks rows. AppTest selected 66 kV, 16 cases, and 40 MM points. AppTest timings include Python/Streamlit script execution and element serialization but exclude browser painting, transfer and Community Cloud runtime. Direct stage timings use the same inputs. PNG timings include Kaleido rendering, footer composition and ZIP writing.
+
+| Workflow | Current measurement | Notes |
+|---|---:|---|
+| Cold local Streamlit readiness | Median **1.188 s**; range **1.172–1.240 s**, 3 processes | Each process returned `200 ok` from `/_stcore/health`. |
+| Source discovery and direct project load | **0.011 s** discovery; **1.056 s** load/validation, one direct load | AppTest upload plus initial Summary took **2.162 s**. No blocking source issues. |
+| Data & references warm reruns | Median **0.199 s**; range **0.194–0.200 s**, 5 reruns | 47.9 MB uploads remain selected; this tab emits no charts. |
+| First run-resolved LL/SDPF heatmap at 66 kV | **2.026 s** | 32,000 eligible run/MM observations after voltage scope. |
+| Warm run-resolved heatmap reruns | Median **0.441 s**; range **0.422–0.463 s**, 4 reruns | Same AppTest session; direct screen of all 53,300 peak rows had median **1.487 s** over 3 calls. |
+| First All envelopes render at 66 kV | **2.155 s** | 681 LG and 680 LL traces; specs were 6,480,260 and 6,435,374 bytes. |
+| Warm All envelopes reruns | Median **2.200 s**; range **2.136–2.202 s**, 3 reruns | Same session and selection; browser paint excluded. |
+| Actual 07 All envelopes report ZIP | **8.125 s**; **2,437,380 bytes** | Exact 681/680 page figures; two 3600 × 2100 px PNGs. |
+| Actual 07 run-resolved heatmap ZIP | **5.724 s**; **1,004,615 bytes** | A 40 × 16 panel split into 3040 × 3956 and 3040 × 1280 px PNGs. |
+| Large paginated heatmap ZIP | **11.425 s**; **1,289,540 bytes** | Synthetic 36 × 36 matrix, 1,296 records, four PNGs at 4800 × 3956, 1920 × 3956, 4800 × 1280 and 1920 × 1280 px. |
+
+The 07 LG, LL, run-peaks, MM-blocks and SA-curve DataFrames use **79.31 MiB** by deep memory measurement; uploaded bytes total **45.67 MiB**. In the same-process AppTest working-set sample, memory was 67.6 MiB before app startup, 134.2 MiB after empty startup, 392.2 MiB after upload/Summary (peak 671.4 MiB), and 460.9 MiB after two warm All reruns (peak 687.4 MiB). This includes the AppTest harness and is not a live-server or hosted-memory measurement.
+
+Direct 07 LL/SDPF screen medians were 1.487 s for run peaks and 1.353 s for merged representative curves. On the 40 × 16 run-resolved panel, aggregation took 0.110 s and figure construction 0.011 s. No Streamlit exceptions occurred. Static AST inspection found no duplicate top-level function names or byte-identical function bodies across 11 production Python modules. `ruff` and `pyflakes` are not installed; no lint dependency was added. The audit's prioritized proposals and limitations are in [OPTIMISATION_AUDIT_2026-11-06.md](OPTIMISATION_AUDIT_2026-11-06.md); tests and operational checks are in [VALIDATION.md](VALIDATION.md).
+
+The existing `1e-9 kV` comparison tolerance is centralized in `limits.py`. This removes a repeated numeric rule across All envelopes and both heatmap source modes; it does not target runtime performance. Exact output hashes for 07 data before and after the change are recorded in [VALIDATION.md](VALIDATION.md).

@@ -10,6 +10,7 @@ import pandas as pd
 
 CHANGEOVER_S = 0.020
 SAFETY_FACTOR = 1.15
+IC_LIMIT_TOLERANCE_KV = 1e-9
 
 
 def ic_values(

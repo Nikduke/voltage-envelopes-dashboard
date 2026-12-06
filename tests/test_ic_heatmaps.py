@@ -4,22 +4,27 @@ from zipfile import ZipFile
 import numpy as np
 import pandas as pd
 import pytest
+from PIL import Image
 
 from chart_exports import (
     HEATMAP_PNG_FOOTER_HEIGHT,
+    PNG_EXPORT_SCALE,
+    _append_heatmap_legend_footer,
     _heatmap_footer_note,
     export_ic_heatmap_charts_zip,
 )
 from exports import export_xlsx_bytes
 from ic_heatmaps import (
     HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_LARGEST_EXCESS,
+    HEATMAP_OUTLINE_WIDTH,
     add_missing_envelope_exclusions,
     aggregate_ic_heatmaps,
     case_name_dimensions,
     screen_ic_envelopes,
     screen_run_peak_data,
 )
-from limits import SAFETY_FACTOR
+from limits import IC_LIMIT_TOLERANCE_KV, SAFETY_FACTOR, ic_screening_limits
 from plots import build_ic_heatmap_figure
 
 
@@ -280,6 +285,92 @@ def test_threshold_equality_is_not_an_exceedance_and_actual_is_inclusive_safety(
     assert results["Actual exceedance runs"] == (2,)
 
 
+def test_legacy_screening_uses_shared_strict_ic_tolerance_for_both_limits():
+    small_limits = _limits(siwl_lg=IC_LIMIT_TOLERANCE_KV)
+    limits = ic_screening_limits(small_limits, "LG", "SIWL").iloc[0]
+    actual = float(limits["Withstand_kV_peak"])
+    safety = float(limits["Safety_threshold_kV_peak"])
+    rows = [
+        (case, "MM_A", 0.019, threshold + offset, run, "AG")
+        for run, (case, threshold, offset) in enumerate(
+            (
+                ("actual-equal", actual, 0.0),
+                ("actual-tolerance", actual, IC_LIMIT_TOLERANCE_KV),
+                ("actual-over", actual, 2 * IC_LIMIT_TOLERANCE_KV),
+                ("safety-equal", safety, 0.0),
+                ("safety-tolerance", safety, IC_LIMIT_TOLERANCE_KV),
+                ("safety-over", safety, 2 * IC_LIMIT_TOLERANCE_KV),
+            ),
+            start=1,
+        )
+    ]
+
+    results = _screened(rows, mm_blocks=small_limits, withstand="SIWL").eligible.set_index("Case")
+
+    assert results["Actual withstand exceeded"].to_dict() == {
+        "actual-equal": False,
+        "actual-tolerance": False,
+        "actual-over": True,
+        "safety-equal": False,
+        "safety-tolerance": False,
+        "safety-over": True,
+    }
+    assert results["Safety threshold exceeded"].to_dict() == {
+        "actual-equal": False,
+        "actual-tolerance": True,
+        "actual-over": True,
+        "safety-equal": False,
+        "safety-tolerance": False,
+        "safety-over": True,
+    }
+
+
+def test_run_peak_screening_uses_shared_strict_ic_tolerance_for_both_limits():
+    small_limits = _limits(siwl_lg=IC_LIMIT_TOLERANCE_KV)
+    limits = ic_screening_limits(small_limits, "LG", "SIWL").iloc[0]
+    actual = float(limits["Withstand_kV_peak"])
+    safety = float(limits["Safety_threshold_kV_peak"])
+    rows = [
+        {
+            "Case": case,
+            "Run": run,
+            "Fault_type": "AG",
+            "MM_ID": "MM_A",
+            "LG_SFO_kV_peak": threshold + offset,
+        }
+        for run, (case, threshold, offset) in enumerate(
+            (
+                ("actual-equal", actual, 0.0),
+                ("actual-tolerance", actual, IC_LIMIT_TOLERANCE_KV),
+                ("actual-over", actual, 2 * IC_LIMIT_TOLERANCE_KV),
+                ("safety-equal", safety, 0.0),
+                ("safety-tolerance", safety, IC_LIMIT_TOLERANCE_KV),
+                ("safety-over", safety, 2 * IC_LIMIT_TOLERANCE_KV),
+            ),
+            start=1,
+        )
+    ]
+
+    results = screen_run_peak_data(pd.DataFrame(rows), small_limits, "LG", "SIWL").eligible.set_index("Case")
+
+    assert results["Actual withstand exceeded"].to_dict() == {
+        "actual-equal": False,
+        "actual-tolerance": False,
+        "actual-over": True,
+        "safety-equal": False,
+        "safety-tolerance": False,
+        "safety-over": True,
+    }
+    assert results["Safety threshold exceeded"].to_dict() == {
+        "actual-equal": False,
+        "actual-tolerance": True,
+        "actual-over": True,
+        "safety-equal": False,
+        "safety-tolerance": False,
+        "safety-over": True,
+    }
+
+
 def test_representative_envelope_counts_once_across_pointwise_run_provenance():
     rows = [
         ("C1", "MM_A", 0.020 + index * 0.002, 150.0 if index < 3 else (130.0 if index < 7 else 100.0), index + 1, "AG")
@@ -481,7 +572,30 @@ def test_heatmap_plot_uses_incidence_scale_and_outlines_governing_cell():
     ]
     assert len(governing_outlines) == 1
     assert governing_outlines[0].line.color == HEATMAP_COLOR_GOVERNING
-    assert governing_outlines[0].line.width == 3
+    assert governing_outlines[0].line.width == HEATMAP_OUTLINE_WIDTH
+    assert governing_outlines[0].line.dash == "solid"
+    largest_outlines = [
+        shape for shape in figure.layout.shapes if shape.name == "largest-limit-excess-cell"
+    ]
+    assert len(largest_outlines) == 1
+    assert largest_outlines[0].line.color == HEATMAP_COLOR_LARGEST_EXCESS
+    assert largest_outlines[0].line.width == HEATMAP_OUTLINE_WIDTH
+    assert largest_outlines[0].line.dash == "dash"
+    assert (
+        largest_outlines[0].x0,
+        largest_outlines[0].x1,
+        largest_outlines[0].y0,
+        largest_outlines[0].y1,
+    ) == (
+        governing_outlines[0].x0,
+        governing_outlines[0].x1,
+        governing_outlines[0].y0,
+        governing_outlines[0].y1,
+    )
+    shape_names = [shape.name for shape in figure.layout.shapes]
+    assert shape_names.index("governing-cell") < shape_names.index("largest-limit-excess-cell")
+    assert figure.layout.yaxis.autorange is False
+    assert figure.layout.yaxis.range == (0.5, -0.5)
 
     page_figure = build_ic_heatmap_figure(
         panel,
@@ -491,6 +605,8 @@ def test_heatmap_plot_uses_incidence_scale_and_outlines_governing_cell():
     )
     assert page_figure.layout.annotations == figure.layout.annotations
     assert page_figure.layout.margin == figure.layout.margin
+    assert page_figure.layout.yaxis.autorange is False
+    assert page_figure.layout.yaxis.range == figure.layout.yaxis.range
     assert page_figure.layout.margin.b == 88
     assert figure.layout.showlegend is False
     assert page_figure.layout.showlegend is False
@@ -502,6 +618,231 @@ def test_heatmap_plot_uses_incidence_scale_and_outlines_governing_cell():
     assert figure.data[0].zmax == 300
     assert list(figure.data[0].z[0]) == [300.0, 0.0]
     assert len(figure.data[0].colorscale) > 4
+
+
+def test_coincident_heatmap_outlines_render_both_colours_to_png():
+    assert HEATMAP_COLOR_LARGEST_EXCESS == "#FF0000"
+    panel = _aggregate(
+        _screened(
+            [
+                ("C1", "MM_A", 0.020, 200.0, 1, "AG"),
+                ("C2", "MM_A", 0.020, 50.0, 2, "AB"),
+            ]
+        )
+    )[0]
+    figure = build_ic_heatmap_figure(panel, voltage=66, measurement="LG", withstand="SDPF")
+    image = Image.open(BytesIO(figure.to_image(format="png"))).convert("RGB")
+    pixels = np.asarray(image)
+    blue = np.frombuffer(bytes.fromhex(HEATMAP_COLOR_GOVERNING[1:]), dtype=np.uint8)
+    red = np.frombuffer(bytes.fromhex(HEATMAP_COLOR_LARGEST_EXCESS[1:]), dtype=np.uint8)
+    blue_y, blue_x = np.where(np.all(pixels == blue, axis=2))
+    red_y, red_x = np.where(np.all(pixels == red, axis=2))
+    assert blue_x.size and red_x.size
+    assert max(blue_x.min(), red_x.min()) <= min(blue_x.max(), red_x.max())
+    assert max(blue_y.min(), red_y.min()) <= min(blue_y.max(), red_y.max())
+
+
+def test_highest_incidence_and_largest_limit_excess_mark_different_mm_cells():
+    limits = pd.concat(
+        [_limits("MM_A"), _limits("MM_B")],
+        ignore_index=True,
+    )
+    run_rows = []
+    for mm_id, exceedance_runs, peak in (("MM_A", range(1, 6), 142.0), ("MM_B", (1,), 180.0)):
+        for run in range(1, 11):
+            value = peak if run in exceedance_runs else 50.0
+            run_rows.append(
+                {
+                    "Case": "C1",
+                    "Run": run,
+                    "Fault_type": "AG",
+                    "MM_ID": mm_id,
+                    "LG_SFO_kV_peak": value,
+                    "LG_TOV_kV_peak": value,
+                    "LL_SFO_kV_peak": value,
+                    "LL_TOV_kV_peak": value,
+                }
+            )
+    screening = screen_run_peak_data(pd.DataFrame(run_rows), limits, "LG", "SDPF")
+    panel = _aggregate(
+        screening,
+        dimensions=pd.DataFrame({"Case": ["C1"]}),
+        y_axis="MM element",
+        run_axes=("Run", "Recorded fault type"),
+        observation_label="Eligible run/MM observations",
+        run_resolved=True,
+    )[0]
+    cells = panel.cells.set_index("Y")
+    assert cells.loc["MM_A", "Actual withstand (%)"] == 50.0
+    assert cells.loc["MM_B", "Actual withstand (%)"] == 10.0
+    assert cells.loc["MM_A", "Governing cell"]
+    assert not cells.loc["MM_A", "Largest limit excess cell"]
+    assert cells.loc["MM_B", "Largest limit excess cell"]
+    assert not cells.loc["MM_B", "Governing cell"]
+
+    figure = build_ic_heatmap_figure(panel, voltage=66, measurement="LG", withstand="SDPF")
+    governing = next(shape for shape in figure.layout.shapes if shape.name == "governing-cell")
+    largest = next(shape for shape in figure.layout.shapes if shape.name == "largest-limit-excess-cell")
+    assert (governing.x0, governing.y0) == (-0.5, -0.5)
+    assert (largest.x0, largest.y0) == (-0.5, 0.5)
+    assert governing.x1 - governing.x0 == largest.x1 - largest.x0 == 1
+    assert governing.y1 - governing.y0 == largest.y1 - largest.y0 == 1
+
+
+def test_heatmap_png_footer_uses_solid_blue_and_dashed_red_keys():
+    panel = _aggregate(
+        _screened([("C1", "MM_A", 0.020, 200.0, 1, "AG")])
+    )[0]
+    source = BytesIO()
+    Image.new("RGB", (800, 80), "white").save(source, format="PNG")
+    exported = _append_heatmap_legend_footer(
+        source.getvalue(), panel, left_margin=20, right_margin=20
+    )
+    pixels = np.asarray(Image.open(BytesIO(exported)).convert("RGB"))
+    blue = np.frombuffer(bytes.fromhex(HEATMAP_COLOR_GOVERNING[1:]), dtype=np.uint8)
+    red = np.frombuffer(bytes.fromhex(HEATMAP_COLOR_LARGEST_EXCESS[1:]), dtype=np.uint8)
+    blue_y, blue_x = np.where(np.all(pixels[80:] == blue, axis=2))
+    red_y, red_x = np.where(np.all(pixels[80:] == red, axis=2))
+    assert blue_x.size and red_x.size
+    assert (blue_x.max() - blue_x.min(), blue_y.max() - blue_y.min()) == (
+        red_x.max() - red_x.min(),
+        red_y.max() - red_y.min(),
+    )
+
+    def run_count(indices):
+        return 1 + int(np.count_nonzero(np.diff(np.sort(indices)) > 1))
+
+    blue_top = blue_y.min() + 80
+    red_top = red_y.min() + 80
+    blue_row = np.where(np.all(pixels[blue_top] == blue, axis=1))[0]
+    red_row = np.where(np.all(pixels[red_top] == red, axis=1))[0]
+    assert run_count(blue_row) == 1
+    assert run_count(red_row) > 1
+
+
+def test_largest_limit_excess_falls_back_to_safety_only_violations():
+    limits = pd.concat(
+        [_limits("MM_A"), _limits("MM_B")],
+        ignore_index=True,
+    )
+    run_rows = []
+    for mm_id, exceedance_runs, peak in (("MM_A", range(1, 6), 130.0), ("MM_B", (1,), 140.0)):
+        for run in range(1, 11):
+            value = peak if run in exceedance_runs else 50.0
+            run_rows.append(
+                {
+                    "Case": "C1",
+                    "Run": run,
+                    "Fault_type": "AG",
+                    "MM_ID": mm_id,
+                    "LG_SFO_kV_peak": value,
+                    "LG_TOV_kV_peak": value,
+                    "LL_SFO_kV_peak": value,
+                    "LL_TOV_kV_peak": value,
+                }
+            )
+    screening = screen_run_peak_data(pd.DataFrame(run_rows), limits, "LG", "SDPF")
+    panel = _aggregate(
+        screening,
+        dimensions=pd.DataFrame({"Case": ["C1"]}),
+        y_axis="MM element",
+        run_axes=("Run", "Recorded fault type"),
+        observation_label="Eligible run/MM observations",
+        run_resolved=True,
+    )[0]
+    cells = panel.cells.set_index("Y")
+    assert cells["Actual withstand exceedances"].sum() == 0
+    assert cells.loc["MM_A", "Governing cell"]
+    assert cells.loc["MM_B", "Largest limit excess cell"]
+
+
+def test_heatmap_colour_encodes_its_own_incidence_percent():
+    limits = pd.concat([_limits(f"MM_{letter}") for letter in "ABCDEF"], ignore_index=True)
+    run_rows = []
+    safety_run_counts = {
+        "MM_A": 21,
+        "MM_B": 7,
+        "MM_C": 7,
+        "MM_D": 21,
+        "MM_E": 21,
+        "MM_F": 21,
+    }
+    actual_runs = {
+        "MM_A": 1,
+        "MM_B": 1,
+        "MM_C": 0,
+        "MM_D": 0,
+        "MM_E": 7,
+        "MM_F": 21,
+    }
+    for mm_id in safety_run_counts:
+        for run in range(1, 51):
+            if run <= actual_runs[mm_id]:
+                value = 150.0
+            elif run <= safety_run_counts[mm_id]:
+                value = 130.0
+            else:
+                value = 50.0
+            run_rows.append(
+                {
+                    "Case": "C1",
+                    "Run": run,
+                    "Fault_type": "AG",
+                    "MM_ID": mm_id,
+                    "LG_SFO_kV_peak": value,
+                    "LG_TOV_kV_peak": value,
+                    "LL_SFO_kV_peak": value,
+                    "LL_TOV_kV_peak": value,
+                }
+            )
+    screening = screen_run_peak_data(pd.DataFrame(run_rows), limits, "LG", "SDPF")
+    panel = _aggregate(
+        screening,
+        dimensions=pd.DataFrame({"Case": ["C1"]}),
+        y_axis="MM element",
+        run_axes=("Run", "Recorded fault type"),
+        observation_label="Eligible run/MM observations",
+        run_resolved=True,
+    )[0]
+    cells = panel.cells.set_index("Y")
+    assert cells.loc["MM_A", "Safety threshold (%)"] == 42.0
+    assert cells.loc["MM_B", "Safety threshold (%)"] == 14.0
+    assert cells.loc["MM_A", "Heatmap value"] == cells.loc["MM_B", "Heatmap value"] == 202.0
+    assert cells.loc["MM_C", "Heatmap value"] == 114.0
+    assert cells.loc["MM_D", "Heatmap value"] == 142.0
+    assert cells.loc["MM_E", "Actual withstand (%)"] == 14.0
+    assert cells.loc["MM_F", "Actual withstand (%)"] == 42.0
+    assert cells.loc["MM_E", "Safety threshold (%)"] == cells.loc["MM_F", "Safety threshold (%)"] == 42.0
+    assert cells.loc["MM_E", "Heatmap value"] == 214.0
+    assert cells.loc["MM_F", "Heatmap value"] == 242.0
+
+    figure = build_ic_heatmap_figure(panel, voltage=66, measurement="LG", withstand="SDPF")
+    heatmap = figure.data[0]
+
+    def rgb_at(value):
+        position = (value - heatmap.zmin) / (heatmap.zmax - heatmap.zmin)
+        scale = list(heatmap.colorscale)
+        upper = next(index for index, (stop, _) in enumerate(scale) if stop >= position)
+        lower = max(upper - 1, 0)
+        lower_stop, lower_colour = scale[lower]
+        upper_stop, upper_colour = scale[upper]
+        fraction = (position - lower_stop) / (upper_stop - lower_stop)
+        lower_rgb = tuple(int(lower_colour[index : index + 2], 16) for index in (1, 3, 5))
+        upper_rgb = tuple(int(upper_colour[index : index + 2], 16) for index in (1, 3, 5))
+        return tuple(
+            round(lower + (upper - lower) * fraction)
+            for lower, upper in zip(lower_rgb, upper_rgb)
+        )
+
+    safety_14 = rgb_at(114.0)
+    safety_42 = rgb_at(142.0)
+    actual_14 = rgb_at(214.0)
+    actual_42 = rgb_at(242.0)
+    assert all(darker < lighter for darker, lighter in zip(safety_42, safety_14))
+    assert all(darker < lighter for darker, lighter in zip(actual_42, actual_14))
+    assert sum(abs(darker - lighter) for darker, lighter in zip(actual_42, actual_14)) > sum(
+        abs(darker - lighter) for darker, lighter in zip(rgb_at(204.0), rgb_at(202.0))
+    )
 
 
 def test_heatmap_hover_omits_unavailable_run_and_fault_and_names_siwl_limit():
@@ -690,6 +1031,8 @@ def test_grouped_heatmap_shows_c_values_above_columns_and_a_spacer_between_group
     assert all(annotation.yref == "paper" for annotation in annotations)
     assert all(annotation.yanchor == "bottom" for annotation in annotations)
     assert figure.layout.margin.t >= 145
+    assert figure.layout.yaxis.autorange is False
+    assert figure.layout.yaxis.range == (len(panel.row_labels) - 0.5, -0.5)
     assert panel.column_groups == ("C1", "C1", "C3", "C4")
     white_gaps = [
         shape for shape in figure.layout.shapes
@@ -753,6 +1096,8 @@ def test_case_token_axes_show_pooled_mm_envelope_percentages():
         if (x, y) == (0, 0)
     ]
     assert labels == ["33.3%<br>66.7%"]
+    assert figure.layout.yaxis.autorange is False
+    assert figure.layout.yaxis.range == (len(panel.row_labels) - 0.5, -0.5)
     assert list(figure.data[0].z[0]) == pytest.approx([200 + 100 / 3, 100 + 100 / 3])
     assert figure.data[0].z[1][0] == 0
     assert figure.data[0].z[1][1] == -1
@@ -764,6 +1109,7 @@ def test_case_token_axes_show_pooled_mm_envelope_percentages():
     )
     assert report_figure.layout.margin == figure.layout.margin
     assert report_figure.layout.height == figure.layout.height
+    assert report_figure.layout.yaxis.range == figure.layout.yaxis.range
 
 
 def test_heatmap_zip_contains_only_displayed_panels_and_splits_large_matrices(monkeypatch):
@@ -771,10 +1117,17 @@ def test_heatmap_zip_contains_only_displayed_panels_and_splits_large_matrices(mo
     from PIL import Image
 
     rendered_figures = []
+    rendered_scales = []
 
     def fake_to_image(self, **kwargs):
         rendered_figures.append(self)
-        image = Image.new("RGB", (kwargs["width"], kwargs["height"]), "white")
+        scale = kwargs["scale"]
+        rendered_scales.append(scale)
+        image = Image.new(
+            "RGB",
+            (kwargs["width"] * scale, kwargs["height"] * scale),
+            "white",
+        )
         output = BytesIO()
         image.save(output, format="PNG")
         return output.getvalue()
@@ -808,15 +1161,22 @@ def test_heatmap_zip_contains_only_displayed_panels_and_splits_large_matrices(mo
     with ZipFile(BytesIO(output)) as archive:
         names = archive.namelist()
         assert len(names) > 1
+        assert len(names) == len(rendered_figures) == len(rendered_scales)
+        assert rendered_scales == [PNG_EXPORT_SCALE] * len(names)
         assert all(name.startswith(f"66kV_SDPF_LG_{s_dimension}_S1_part_") for name in names)
-        assert all(
-            Image.open(BytesIO(archive.read(name))).height
-            == rendered_figures[index].layout.height + HEATMAP_PNG_FOOTER_HEIGHT
-            for index, name in enumerate(names)
-        )
+        for index, name in enumerate(names):
+            with Image.open(BytesIO(archive.read(name))) as exported:
+                figure = rendered_figures[index]
+                assert exported.size == (
+                    figure.layout.width * PNG_EXPORT_SCALE,
+                    (figure.layout.height + HEATMAP_PNG_FOOTER_HEIGHT)
+                    * PNG_EXPORT_SCALE,
+                )
         exported = Image.open(BytesIO(archive.read(names[0])))
         governing_rgb = tuple(bytes.fromhex(HEATMAP_COLOR_GOVERNING[1:]))
+        largest_rgb = tuple(bytes.fromhex(HEATMAP_COLOR_LARGEST_EXCESS[1:]))
         assert np.any(np.all(np.asarray(exported) == governing_rgb, axis=2))
+        assert np.any(np.all(np.asarray(exported) == largest_rgb, axis=2))
     assert rendered_figures
     assert all(
         figure.layout.margin == page_figure.layout.margin

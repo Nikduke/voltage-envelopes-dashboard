@@ -175,3 +175,78 @@ Each code change should be isolated and measured against the same 05 inputs befo
 - No additional speed change is justified by the present measurements. All envelopes costs about 1.6 s per warm AppTest rerun and builds 6.25 MiB of figure JSON; a chart cache might reduce Python construction but would retain per-state figures and still resend the payload. Measure cache memory and browser latency before adding it.
 - Results workbook export remains slow at about 23 s on the measured 66 kV selection, but it runs only when requested. Benchmarking another XLSX writer is the only clear path to improve it; keep the current writer until workbook equivalence and a repeatable gain are demonstrated.
 - Automated tests cover current app logic and the 05 project. AppTest does not execute the custom component JavaScript or measure browser paint/network latency; those remain the boundary of this audit.
+
+## Current code and performance audit — 6 December 2026
+
+### Scope and method
+
+This follow-up audited the current uncommitted dashboard without changing application behavior. It covered upload discovery, source parsing, screeners, aggregation, active-tab reruns, Plotly payloads, 2× PNG/ZIP generation, cache boundaries, duplicate functions and runtime dependencies. The actual `07_Test_data` was used with 16 cases and 40 MM points selected at 66 kV. Streamlit AppTest measured full script runs, direct functions measured stages, and Kaleido rendered the actual report and heatmap exports. AppTest and local export timing do not measure browser painting or hosted runtime/network behavior.
+
+### Findings and proposed next steps
+
+#### Medium — Cache memory needs a real-server measurement before changing its bounds
+
+**Evidence:** The 07 upload bytes total 45.67 MiB; the LG, LL, run-peaks, MM-blocks and SA-curve DataFrames use 79.31 MiB by deep memory measurement. In the same AppTest process, working set increased from 67.6 MiB to 392.2 MiB after upload/Summary and to 460.9 MiB after All envelopes; process peak reached 687.4 MiB. AppTest includes its test harness, so these are not production-server measurements. `app.py` caches discovery, parsed project data, catalogs, screening and reference tables separately with `max_entries=3`. Discovery results retain source candidates backed by uploaded bytes; the parsed-project cache retains DataFrames. The three-entry bound applies to each cache function, not to a process-wide memory budget.
+
+**Smallest safe next step:** Measure working set on the actual `run_app.bat` server with one 07 session, then with multiple sessions and two or three project uploads. Inspect RSS after upload, tab switches, source replacement and session closure. Change cache ownership or retention only if the server measurements show a meaningful limit is being approached.
+
+**Risk:** Reducing cache bounds can cause repeated CSV parsing and peak screening when users move between projects or sessions. Changing `st.cache_data` to shared mutable resources can leak state across sessions or weaken source isolation.
+
+**Regression check:** Verify source replacement invalidates selected-source and screening results, identical source content still reuses cached work, selections remain session-scoped, and RSS falls after cache eviction/session cleanup.
+
+#### Medium — All envelopes is the largest repeated Python-side interaction cost
+
+**Evidence:** On 07 at 66 kV, the first All envelopes AppTest render took 2.155 s; three same-session reruns had a 2.200 s median. The page figures contain 681 and 680 traces and serialize to 6,480,260 and 6,435,374 bytes. The exact page figures exported to a 2× report ZIP in 8.125 s (two 3600 × 2100 PNGs). The 640 Case × MM curves per measurement must remain individually inspectable, and the app already builds only the active tab's figures.
+
+**Smallest safe next step:** Profile one fixed 07 browser session at a fixed viewport to separate Python construction, Streamlit serialization/transfer, and Plotly paint. Prototype a change only for the measured dominant stage. A figure cache is not supported by current evidence: it would retain large per-selection figures while the browser still receives the serialized traces.
+
+**Risk:** Removing/downsampling traces or hover fields changes the Case/MM provenance workflow. An incomplete figure-cache key could show stale index limits, limit overlays, SA curves, highlights or selections.
+
+**Regression check:** Preserve trace count/order, Case/MM hover identity, IC/SA labels, selected-curve highlighting, index-range behavior and report output; compare browser interaction time at the same viewport, not AppTest alone.
+
+#### Medium — First use of run-resolved heatmaps screens rows in Python
+
+**Evidence:** `ic_heatmaps.py:348` (`screen_run_peak_data`) screened 53,300 actual peak rows in a direct median of 1.487 s over three calls. The first 66 kV LL/SDPF AppTest heatmap took 2.026 s; later axis/plot reruns took a median 0.441 s because full screening is cached. The legacy LL representative-envelope screen took a direct median 1.353 s over three calls. On the 40 × 16 run-resolved panel, aggregation and figure construction took medians of 0.110 s and 0.011 s.
+
+**Smallest safe next step:** Prototype a vectorized per-MM limit join and threshold mask for run peaks while retaining the current source-specific record contract and constructing exclusions/fault details from the same validated rows. Keep the existing implementation unless cold-screen runtime materially improves.
+
+**Risk:** Run/MM records have MM-specific limits; missing/invalid peaks, absent Case × MM pairs, unclassified faults, point selection, threshold tolerance, fault-detail rows and ordering must retain their exact meaning. Do not merge this screener with ranked representative curves.
+
+**Regression check:** On 07, compare every eligible, excluded and fault-detail output column/value with the current implementation. Cover limit/tolerance boundaries, missing/invalid values, unknown MM, absent Case × MM, mapped/unmapped fault, SIWL/0.004 s and SDPF/0.020 s; repeat a three-call cold benchmark.
+
+#### Low — The `1e-9` screening tolerance was repeated (implemented 6 December 2026)
+
+**Evidence:** `analysis.py:162` and `ic_heatmaps.py:271–272,418–419` contain the same numeric tolerance in the all-envelope comparison and both heatmap source modes.
+
+**Update completed:** Defined `IC_LIMIT_TOLERANCE_KV = 1e-9` in `limits.py`; `analysis.py` and both source-specific paths in `ic_heatmaps.py` now use it. The merged and run-resolved loops remain separate because their source contracts differ.
+
+**Risk:** Changing comparison order or tolerance changes borderline classifications. Preserve the current strict `>` behavior and numeric threshold exactly.
+
+**Regression check:** `tests/test_analysis.py` and `tests/test_ic_heatmaps.py` assert the exact limit, one tolerance and above-tolerance classifications for All envelopes and both heatmap modes, for both actual and safety thresholds. On the actual 07 data at 66 kV LL/SDPF, the pre-change and post-change eligible, fault-detail, exclusion and crossing-summary outputs have identical row counts and hashes; see [VALIDATION.md](VALIDATION.md). The tolerance cleanup does not claim a speed improvement.
+
+#### Low — `pytest` is installed from runtime requirements
+
+**Evidence:** `requirements.txt` includes `pytest==9.2.0`; app modules do not import it, while `run_checks.bat` and tests use it.
+
+**Smallest safe next step:** If a cleaner deployment dependency set is desired, move pytest to a development requirements file and update local setup instructions.
+
+**Risk:** Fresh local environments currently install one requirements file for both app and tests. Separating it without updating setup would make `run_checks.bat` fail. This is install hygiene, not a runtime-speed fix.
+
+**Regression check:** Start the app from a clean runtime install and run the full suite from a clean development install.
+
+### Results that do not justify changes
+
+- Cold server readiness was 1.188 s median over three local starts. Direct source discovery took 0.011 s and direct project load/validation took 1.056 s; AppTest upload plus Summary took 2.162 s. These do not indicate a startup rewrite is warranted.
+- Data & references warm reruns took 0.199 s median on the 47.9 MB 07 upload. The view reuses source-derived tables and emits no chart.
+- Actual 07 2× heatmap export took 5.724 s for two pages; the synthetic 36 × 36 matrix took 11.425 s for four pages. Exact 07 All-envelope report figures took 8.125 s for the requested two 3600 × 2100 images. These are explicit-download operations, not tab-switch costs.
+- Static AST inspection across 11 production modules found no duplicate top-level function names or byte-identical function bodies. Summary/detailed orchestration and the two screeners remain distinct for meaningful data-contract reasons; all heatmap modes/axes use the shared aggregator and figure path. `ruff` and `pyflakes` are absent.
+- The complete suite passed 114 tests with five known OpenPyXL Data Validation-extension warnings at the time of this audit. Browser paint, local-server RSS under multiple sessions, and hosted performance were not measured. The later user-requested browser acceptance checked the 07 MM-on-Y spacing and markers; approximate visual gaps are recorded in [VALIDATION.md](VALIDATION.md) and are not performance measurements.
+
+### Recommended order
+
+1. Measure local-server RSS and concurrent-session behavior before changing cache retention.
+2. Profile All envelopes in the actual browser; preserve trace and hover semantics while targeting only the measured dominant stage.
+3. If first-use delay remains material, prototype a vectorized run-peaks screener and compare every result with the current implementation.
+4. **Completed:** Consolidate the shared tolerance with edge tests. Treat pytest separation as dependency hygiene, not a speedup.
+
+The audit itself did not change application code; the tolerance item was subsequently implemented and checked as recorded above. The remaining items are proposals, not completed changes.

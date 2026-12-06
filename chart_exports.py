@@ -17,10 +17,14 @@ from ic_heatmaps import (
     HEATMAP_COLOR_ACTUAL_HIGH,
     HEATMAP_COLOR_ACTUAL_LOW,
     HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_LARGEST_EXCESS,
     HEATMAP_COLOR_NO_DATA,
     HEATMAP_COLOR_NO_EXCEEDANCE,
     HEATMAP_COLOR_SAFETY_HIGH,
     HEATMAP_COLOR_SAFETY_LOW,
+    HEATMAP_LABEL_HIGHEST_INCIDENCE,
+    HEATMAP_LABEL_LARGEST_EXCESS,
+    HEATMAP_OUTLINE_WIDTH,
     ICHeatmapPanel,
 )
 from plots import (
@@ -35,6 +39,28 @@ from plots import (
 
 REPORT_PNG_WIDTH = 1800
 REPORT_PNG_HEIGHT = 1050
+PNG_EXPORT_SCALE = 2
+
+
+def _draw_dashed_rectangle(
+    draw: ImageDraw.ImageDraw,
+    bounds: tuple[int, int, int, int],
+    colour: str,
+    *,
+    scale: int = PNG_EXPORT_SCALE,
+) -> None:
+    left, top, right, bottom = bounds
+    outline_width = HEATMAP_OUTLINE_WIDTH * scale
+    dash_length = 4 * scale
+    dash_step = 7 * scale
+    for start in range(left, right + 1, dash_step):
+        end = min(start + dash_length - 1, right)
+        draw.rectangle((start, top, end, top + outline_width - 1), fill=colour)
+        draw.rectangle((start, bottom - outline_width + 1, end, bottom), fill=colour)
+    for start in range(top, bottom + 1, dash_step):
+        end = min(start + dash_length - 1, bottom)
+        draw.rectangle((left, start, left + outline_width - 1, end), fill=colour)
+        draw.rectangle((right - outline_width + 1, start, right, end), fill=colour)
 REPORT_LEGEND_ROW_HEIGHT = 36
 REPORT_LEGEND_MAX_ROWS = 9
 REPORT_LEGEND_TOP_OFFSET = 120
@@ -138,6 +164,7 @@ def export_report_charts_zip(
                 format="png",
                 width=REPORT_PNG_WIDTH,
                 height=REPORT_PNG_HEIGHT,
+                scale=PNG_EXPORT_SCALE,
             )
             archive.writestr(f"{filename_prefix}_{measurement}.png", image_bytes)
     return output.getvalue()
@@ -153,7 +180,14 @@ def _heatmap_color_rgb(value: str) -> tuple[int, int, int]:
 
 
 def _draw_heatmap_gradient(
-    draw: ImageDraw.ImageDraw, x: int, y: int, width: int, low: str, high: str
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    width: int,
+    low: str,
+    high: str,
+    *,
+    scale: int = PNG_EXPORT_SCALE,
 ) -> None:
     start = _heatmap_color_rgb(low)
     end = _heatmap_color_rgb(high)
@@ -163,8 +197,10 @@ def _draw_heatmap_gradient(
             round(first + (last - first) * proportion)
             for first, last in zip(start, end)
         )
-        draw.line((x + offset, y, x + offset, y + 8), fill=colour)
-    draw.rectangle((x, y, x + width - 1, y + 8), outline="#D0D5DD")
+        draw.line((x + offset, y, x + offset, y + 9 * scale - 1), fill=colour)
+    draw.rectangle(
+        (x, y, x + width - 1, y + 9 * scale - 1), outline="#D0D5DD"
+    )
 
 
 def _heatmap_footer_note(panel: ICHeatmapPanel) -> str:
@@ -174,7 +210,7 @@ def _heatmap_footer_note(panel: ICHeatmapPanel) -> str:
             "Percentages: actual withstand (top), safety threshold including actual (bottom); "
             f"denominator: {denominator}."
         )
-    return "Cell colour shows exceedance incidence; the governing cell is outlined."
+    return "Cell colour shows exceedance incidence; outlines mark the highest incidence and largest limit excess."
 
 
 def _append_heatmap_legend_footer(
@@ -183,43 +219,60 @@ def _append_heatmap_legend_footer(
     *,
     left_margin: int,
     right_margin: int,
+    scale: int = PNG_EXPORT_SCALE,
 ) -> bytes:
-    """Append the page legend below a PNG without changing the plot layout."""
+    """Append a proportionally scaled page legend below a PNG."""
     chart = Image.open(BytesIO(image_bytes)).convert("RGB")
     width, chart_height = chart.size
+    footer_height = HEATMAP_PNG_FOOTER_HEIGHT * scale
     result = Image.new(
-        "RGB", (width, chart_height + HEATMAP_PNG_FOOTER_HEIGHT), "white"
+        "RGB",
+        (width, chart_height + footer_height),
+        "white",
     )
     result.paste(chart, (0, 0))
     draw = ImageDraw.Draw(result)
-    font = ImageFont.load_default(size=14)
-    small_font = ImageFont.load_default(size=12)
-    left = left_margin
-    right = width - right_margin
+    font = ImageFont.load_default(size=14 * scale)
+    small_font = ImageFont.load_default(size=12 * scale)
+    left = left_margin * scale
+    right = width - right_margin * scale
     content_width = max(1, right - left)
 
     def text_width(text: str, selected_font: ImageFont.ImageFont) -> int:
         bounds = draw.textbbox((0, 0), text, font=selected_font)
         return bounds[2] - bounds[0]
 
-    def draw_status(x: int, label: str, colour: str, *, outline: bool = False) -> int:
-        y = chart_height + 12
+    def draw_status(
+        x: int, label: str, colour: str, *, outline: str | None = None
+    ) -> int:
+        y = chart_height + 12 * scale
         if outline:
-            draw.rectangle((x, y, x + 13, y + 13), outline=colour, width=2)
+            bounds = (x, y, x + 14 * scale - 1, y + 14 * scale - 1)
+            if outline == "dash":
+                _draw_dashed_rectangle(draw, bounds, colour, scale=scale)
+            else:
+                draw.rectangle(
+                    bounds, outline=colour, width=HEATMAP_OUTLINE_WIDTH * scale
+                )
         else:
-            draw.rectangle((x, y, x + 12, y + 12), fill=colour)
-        draw.text((x + 19, y - 1), label, font=font, fill="#344054")
-        return x + 19 + text_width(label, font) + 24
+            draw.rectangle(
+                (x, y, x + 13 * scale - 1, y + 13 * scale - 1), fill=colour
+            )
+        draw.text((x + 19 * scale, y - scale), label, font=font, fill="#344054")
+        return x + 19 * scale + text_width(label, font) + 24 * scale
 
     cursor = left
     cursor = draw_status(cursor, "No exceedance", HEATMAP_COLOR_NO_EXCEEDANCE)
     cursor = draw_status(
-        cursor, "Governing cell", HEATMAP_COLOR_GOVERNING, outline=True
+        cursor, HEATMAP_LABEL_HIGHEST_INCIDENCE, HEATMAP_COLOR_GOVERNING, outline="solid"
+    )
+    cursor = draw_status(
+        cursor, HEATMAP_LABEL_LARGEST_EXCESS, HEATMAP_COLOR_LARGEST_EXCESS, outline="dash"
     )
     draw_status(cursor, "No eligible data", HEATMAP_COLOR_NO_DATA)
 
-    gradient_y = chart_height + 39
-    group_gap = 18
+    gradient_y = chart_height + 39 * scale
+    group_gap = 18 * scale
     group_width = max(1, (content_width - group_gap) // 2)
 
     def draw_gradient_group(
@@ -228,14 +281,19 @@ def _append_heatmap_legend_footer(
         label_width = text_width(label, small_font)
         zero_width = text_width("0%", small_font)
         full_width = text_width("100%", small_font)
-        bar_width = max(42, group_width - label_width - zero_width - full_width - 30)
-        draw.text((x, gradient_y - 1), label, font=small_font, fill="#344054")
-        cursor_x = x + label_width + 7
-        draw.text((cursor_x, gradient_y - 1), "0%", font=small_font, fill="#344054")
-        cursor_x += zero_width + 5
-        _draw_heatmap_gradient(draw, cursor_x, gradient_y + 2, bar_width, low, high)
+        bar_width = max(
+            42 * scale,
+            group_width - label_width - zero_width - full_width - 30 * scale,
+        )
+        draw.text((x, gradient_y - scale), label, font=small_font, fill="#344054")
+        cursor_x = x + label_width + 7 * scale
+        draw.text((cursor_x, gradient_y - scale), "0%", font=small_font, fill="#344054")
+        cursor_x += zero_width + 5 * scale
+        _draw_heatmap_gradient(
+            draw, cursor_x, gradient_y + 2 * scale, bar_width, low, high, scale=scale
+        )
         draw.text(
-            (cursor_x + bar_width + 5, gradient_y - 1),
+            (cursor_x + bar_width + 5 * scale, gradient_y - scale),
             "100%",
             font=small_font,
             fill="#344054",
@@ -252,11 +310,11 @@ def _append_heatmap_legend_footer(
     )
 
     note = _heatmap_footer_note(panel)
-    note_y = chart_height + 64
-    chars_per_line = max(24, content_width // 7)
+    note_y = chart_height + 64 * scale
+    chars_per_line = max(24, content_width // (7 * scale))
     for line_index, line in enumerate(wrap(note, width=chars_per_line)):
         draw.text(
-            (left, note_y + line_index * 17),
+            (left, note_y + line_index * 17 * scale),
             line,
             font=small_font,
             fill="#667085",
@@ -347,6 +405,7 @@ def export_ic_heatmap_charts_zip(
                     format="png",
                     width=int(figure.layout.width),
                     height=int(figure.layout.height),
+                    scale=PNG_EXPORT_SCALE,
                 )
                 image_bytes = _append_heatmap_legend_footer(
                     image_bytes,
