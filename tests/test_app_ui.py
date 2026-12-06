@@ -285,9 +285,14 @@ def test_ic_heatmaps_tab_reuses_case_mm_controls_and_hides_unrelated_sidebar_set
     assert len(at.get("plotly_chart")) == 1
     heatmap = json.loads(at.get("plotly_chart")[0].proto.spec)
     assert any(trace.get("type") == "heatmap" for trace in heatmap["data"])
+    assert any(
+        shape.get("name") == "governing-cell"
+        and shape.get("line", {}).get("color") == "#1D4ED8"
+        for shape in heatmap["layout"].get("shapes", [])
+    )
     legend = " ".join(item.value for item in at.markdown)
     assert 'aria-label="IC heatmap legend"' in legend
-    assert all(label in legend for label in ("No exceedance", "Safety-only incidence", "Actual withstand incidence", "No eligible data"))
+    assert all(label in legend for label in ("No exceedance", "Safety-only incidence", "Actual withstand incidence", "No eligible data", "Governing cell"))
     assert legend.count(">0%</span>") == 2
     assert legend.count(">100%</span>") == 2
     assert "linear-gradient(90deg,#FCE8A8 0%,#E3A622 100%)" in legend

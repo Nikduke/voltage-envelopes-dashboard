@@ -1,5 +1,18 @@
 # Changelog and deferred work
 
+## 2026-12-06 — restore governing-cell cue and align heatmap margins
+
+- Draw the existing governing-cell selection as a deep-blue outline on the webpage and include its key in both legends. The highest actual-withstand incidence governs; when no actual breach exists, the highest safety-threshold incidence governs. Equally ranked cells remain outlined.
+- Use one Plotly layout for both the on-page heatmap and the downloaded PNG. Append the export legend and percentage explanation below the rendered plot instead of increasing the plot's bottom margin; reserve that footer space when splitting large matrices.
+- Remove the obsolete figure-context branch and its separate export margins, minimum height, legend traces and annotations.
+
+## 2026-12-06 — unify IC heatmap visual settings and axis spacing
+
+- Audit confirmed that every Y-axis and both heatmap source modes already use one aggregation and figure-building path. The ranked-curve and run-peaks screeners remain separate only to respect their different input contracts.
+- Centralize heatmap status colors, incidence scale values and the cell-percentage display rule so the plot and both legends cannot drift independently. Share figure sizing rules with paginated chart exports.
+- Keep Case labels horizontal whenever the allocated column width fits; rotate them only when labels exceed the available width. Derive figure height from the row count and plot margins instead of reserving an unexplained base height. This removes the unnecessary angled labels and cuts the blank band below the 40-row matrix by 132 px in the 07 test project.
+- Rendered the supplied 07 data at 66 kV, LL/SDPF (40 MM rows × 16 Cases): the same fixed gradient visibly differentiated 22%, 34% and 46% safety incidence, and the plotted x-axis labels were horizontal. Actual incidences in this sample are only 2% or 4%, so those red shades are necessarily close on the fixed linear 0–100% scale; the cell text preserves the exact values. See [VALIDATION.md](VALIDATION.md).
+
 ## 2026-12-05 — make IC Heatmap hovers concise and traceable
 
 - Show actual-limit and inclusive safety-threshold exceedance counts as fractions of eligible observations.

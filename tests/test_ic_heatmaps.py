@@ -5,9 +5,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from chart_exports import export_ic_heatmap_charts_zip
+from chart_exports import (
+    HEATMAP_PNG_FOOTER_HEIGHT,
+    _heatmap_footer_note,
+    export_ic_heatmap_charts_zip,
+)
 from exports import export_xlsx_bytes
 from ic_heatmaps import (
+    HEATMAP_COLOR_GOVERNING,
     add_missing_envelope_exclusions,
     aggregate_ic_heatmaps,
     case_name_dimensions,
@@ -152,15 +157,13 @@ def test_run_heatmap_denominators_are_per_eligible_run_mm_observation():
     assert ag["Eligible run/MM observations"] == 4
     assert ag["Actual withstand (%)"] == pytest.approx(50)
     assert ag["Safety threshold (%)"] == pytest.approx(75)
+    assert "denominator: eligible run/MM observations" in _heatmap_footer_note(mm_panel)
 
     figure = build_ic_heatmap_figure(
         mm_panel,
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
     labels = [
         label
@@ -174,12 +177,31 @@ def test_run_heatmap_denominators_are_per_eligible_run_mm_observation():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
     )
-    report_context = " ".join(annotation.text for annotation in report_figure.layout.annotations)
-    assert "denominator: eligible run/MM observations" in report_context
-    assert "eligible Case × MM envelopes" not in report_context
+    assert report_figure.layout.margin == figure.layout.margin
+    assert report_figure.layout.height == figure.layout.height
+
+    legacy_screening = _screened(
+        [
+            ("C1_F01", "MM_A", 0.020, 260.0, 1, "AG"),
+            ("C1_F01", "MM_B", 0.020, 100.0, 1, "AG"),
+        ],
+        mm_blocks=limits,
+    )
+    legacy_panel = _aggregate(
+        legacy_screening,
+        dimensions=dimensions,
+        y_axis="MM element",
+        observation_label="Eligible Case × MM envelopes",
+    )[0]
+    legacy_figure = build_ic_heatmap_figure(
+        legacy_panel,
+        voltage=66,
+        measurement="LG",
+        withstand="SDPF",
+    )
+    assert legacy_figure.layout.margin == figure.layout.margin
+    assert legacy_figure.layout.height == figure.layout.height
 
 
 def test_run_heatmap_fault_axis_is_unavailable_without_fault_mapping():
@@ -390,8 +412,6 @@ def test_percentages_aggregate_counts_and_zero_no_data_cells_are_distinct():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
     )
     assert no_data_figure.data[0].customdata[0][0][0].endswith("<br>No eligible data")
 
@@ -437,7 +457,7 @@ def test_reused_dimension_in_two_structure_controls_is_rejected():
         )
 
 
-def test_heatmap_plot_uses_incidence_scale_without_numbers_or_governing_outline():
+def test_heatmap_plot_uses_incidence_scale_and_outlines_governing_cell():
     screening = _screened(
         [
             ("C1", "MM_A", 0.020, 200.0, 1, "AG"),
@@ -450,41 +470,34 @@ def test_heatmap_plot_uses_incidence_scale_without_numbers_or_governing_outline(
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
     )
     assert figure.data[0].type == "heatmap"
     assert figure.data[0].customdata.shape[-1] == 1
     assert figure.data[0].hovertemplate == "%{customdata[0]}<extra></extra>"
     assert figure.data[0].text is None
     assert figure.data[0].texttemplate is None
-    assert len(figure.layout.shapes) == 0
-    assert {trace.name for trace in figure.data[1:]} == {
-        "No exceedance",
-        "Safety-only incidence (0–100%)",
-        "Actual withstand incidence (0–100%)",
-        "No eligible data",
-    }
+    governing_outlines = [
+        shape for shape in figure.layout.shapes if shape.name == "governing-cell"
+    ]
+    assert len(governing_outlines) == 1
+    assert governing_outlines[0].line.color == HEATMAP_COLOR_GOVERNING
+    assert governing_outlines[0].line.width == 3
 
     page_figure = build_ic_heatmap_figure(
         panel,
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
-    assert not page_figure.layout.annotations
-    assert page_figure.layout.margin.b < figure.layout.margin.b
+    assert page_figure.layout.annotations == figure.layout.annotations
+    assert page_figure.layout.margin == figure.layout.margin
     assert page_figure.layout.margin.b == 88
-    assert figure.layout.showlegend is True
+    assert figure.layout.showlegend is False
     assert page_figure.layout.showlegend is False
     assert max(max(row) for row in figure.data[0].z) == pytest.approx(300.0)
     assert max(max(row) for row in page_figure.data[0].z) == pytest.approx(300.0)
     assert page_figure.layout.xaxis.tickangle == 0
     assert figure.data[0].showscale is False
-    assert len(figure.layout.shapes) == 0
     assert figure.data[0].zmin == -1
     assert figure.data[0].zmax == 300
     assert list(figure.data[0].z[0]) == [300.0, 0.0]
@@ -502,9 +515,6 @@ def test_heatmap_hover_omits_unavailable_run_and_fault_and_names_siwl_limit():
         voltage=66,
         measurement="LG",
         withstand="SIWL",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
 
     tooltip = figure.data[0].customdata[0][0][0]
@@ -541,9 +551,6 @@ def test_pooled_token_hover_keeps_case_scope_and_uses_actual_axis_labels():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
 
     tooltip = figure.data[0].customdata[row_index][column_index][0]
@@ -586,9 +593,6 @@ def test_pooled_fault_and_run_axes_keep_recorded_fault_run_pair_once():
             voltage=66,
             measurement="LG",
             withstand="SDPF",
-            changeover_ms=20,
-            safety_factor=SAFETY_FACTOR,
-            include_context=False,
         )
 
         tooltip = figure.data[0].customdata[row_index][0][0]
@@ -616,9 +620,6 @@ def test_unclassified_fault_axis_stays_visible_without_inventing_fault_detail():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
 
     tooltip = figure.data[0].customdata[row_index][0][0]
@@ -655,9 +656,6 @@ def test_small_positive_limit_excess_is_not_rounded_to_zero():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
 
     tooltip = figure.data[0].customdata[0][0][0]
@@ -685,9 +683,6 @@ def test_grouped_heatmap_shows_c_values_above_columns_and_a_spacer_between_group
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
 
     annotations = list(figure.layout.annotations)
@@ -737,6 +732,7 @@ def test_case_token_axes_show_pooled_mm_envelope_percentages():
     assert cell["Safety-threshold exceedances"] == 2
     assert cell["Actual withstand (%)"] == pytest.approx(100 / 3)
     assert cell["Safety threshold (%)"] == pytest.approx(200 / 3)
+    assert "denominator: eligible Case × MM envelopes" in _heatmap_footer_note(panel)
     safety_only_cell = panel.cells.loc[
         panel.cells["Y"].eq("C1") & panel.cells["X"].eq("F02")
     ].iloc[0]
@@ -748,9 +744,6 @@ def test_case_token_axes_show_pooled_mm_envelope_percentages():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
-        include_context=False,
     )
     labels = [
         label
@@ -768,17 +761,25 @@ def test_case_token_axes_show_pooled_mm_envelope_percentages():
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
     )
-    report_context = " ".join(annotation.text for annotation in report_figure.layout.annotations)
-    assert "denominator: eligible Case × MM envelopes" in report_context
+    assert report_figure.layout.margin == figure.layout.margin
+    assert report_figure.layout.height == figure.layout.height
 
 
 def test_heatmap_zip_contains_only_displayed_panels_and_splits_large_matrices(monkeypatch):
     import plotly.graph_objects as go
+    from PIL import Image
 
-    monkeypatch.setattr(go.Figure, "to_image", lambda self, **kwargs: b"PNG")
+    rendered_figures = []
+
+    def fake_to_image(self, **kwargs):
+        rendered_figures.append(self)
+        image = Image.new("RGB", (kwargs["width"], kwargs["height"]), "white")
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+    monkeypatch.setattr(go.Figure, "to_image", fake_to_image)
     rows = [
         (f"C{index}_S{index % 2 + 1}", "MM_A", 0.020, 50.0, index, "AG")
         for index in range(100)
@@ -795,19 +796,33 @@ def test_heatmap_zip_contains_only_displayed_panels_and_splits_large_matrices(mo
         split_values=["S1"],
         dimension_positions=positions,
     )
+    page_figure = build_ic_heatmap_figure(
+        panels[0], voltage=66, measurement="LG", withstand="SDPF"
+    )
     output = export_ic_heatmap_charts_zip(
         panels,
         voltage=66,
         measurement="LG",
         withstand="SDPF",
-        changeover_ms=20,
-        safety_factor=SAFETY_FACTOR,
     )
     with ZipFile(BytesIO(output)) as archive:
         names = archive.namelist()
         assert len(names) > 1
         assert all(name.startswith(f"66kV_SDPF_LG_{s_dimension}_S1_part_") for name in names)
-        assert all(archive.read(name) == b"PNG" for name in names)
+        assert all(
+            Image.open(BytesIO(archive.read(name))).height
+            == rendered_figures[index].layout.height + HEATMAP_PNG_FOOTER_HEIGHT
+            for index, name in enumerate(names)
+        )
+        exported = Image.open(BytesIO(archive.read(names[0])))
+        governing_rgb = tuple(bytes.fromhex(HEATMAP_COLOR_GOVERNING[1:]))
+        assert np.any(np.all(np.asarray(exported) == governing_rgb, axis=2))
+    assert rendered_figures
+    assert all(
+        figure.layout.margin == page_figure.layout.margin
+        and figure.layout.height == page_figure.layout.height
+        for figure in rendered_figures
+    )
 
 
 def test_existing_workbook_export_accepts_heatmap_result_sheets():

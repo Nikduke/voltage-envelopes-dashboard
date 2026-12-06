@@ -13,7 +13,21 @@ import plotly.express as px
 
 from limits import CHANGEOVER_S, ic_curve
 from sa_data import SAData
-from ic_heatmaps import ICHeatmapPanel
+from ic_heatmaps import (
+    HEATMAP_COLOR_ACTUAL_HIGH,
+    HEATMAP_COLOR_ACTUAL_LOW,
+    HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_NO_DATA,
+    HEATMAP_COLOR_NO_EXCEEDANCE,
+    HEATMAP_COLOR_SAFETY_HIGH,
+    HEATMAP_COLOR_SAFETY_LOW,
+    HEATMAP_VALUE_ACTUAL_BASE,
+    HEATMAP_VALUE_MAX,
+    HEATMAP_VALUE_NO_DATA,
+    HEATMAP_VALUE_NO_EXCEEDANCE,
+    HEATMAP_VALUE_SAFETY_BASE,
+    ICHeatmapPanel,
+)
 
 
 CASE_COLOURS = px.colors.qualitative.Safe
@@ -33,6 +47,17 @@ LEGEND_TOP_OFFSET = 78
 SUMMARY_LEGEND_TOP_OFFSET = 48
 LEGEND_GAP = 18
 LEGEND_BOTTOM_PADDING = 24
+HEATMAP_BASE_WIDTH = 240
+HEATMAP_ROW_HEIGHT = 48
+HEATMAP_MIN_COLUMN_WIDTH = 80
+HEATMAP_MAX_COLUMN_WIDTH = 190
+HEATMAP_COLUMN_WIDTH_PER_CHARACTER = 8
+HEATMAP_MIN_FIGURE_WIDTH = 900
+HEATMAP_MIN_FIGURE_HEIGHT = 520
+HEATMAP_TOP_MARGIN = 90
+HEATMAP_GROUPED_TOP_MARGIN = 145
+HEATMAP_PAGE_BOTTOM_MARGIN = 88
+HEATMAP_COLOR_TRANSITION_EPSILON = 1e-6
 
 
 def _mm_row_lookup(mm_blocks: pd.DataFrame | None) -> dict[str, pd.Series]:
@@ -276,6 +301,34 @@ def _heatmap_hover_number(value: object) -> str:
     return f"{number:.1f}".rstrip("0").rstrip(".")
 
 
+def _heatmap_column_width(labels: tuple[str, ...]) -> int:
+    max_label_length = max((len(label) for label in labels), default=8)
+    return max(
+        HEATMAP_MIN_COLUMN_WIDTH,
+        min(
+            HEATMAP_MAX_COLUMN_WIDTH,
+            max_label_length * HEATMAP_COLUMN_WIDTH_PER_CHARACTER,
+        ),
+    )
+
+
+def _heatmap_color_position(value: float) -> float:
+    return (
+        (value - HEATMAP_VALUE_NO_DATA)
+        / (HEATMAP_VALUE_MAX - HEATMAP_VALUE_NO_DATA)
+    )
+
+
+def _heatmap_margins(panel: ICHeatmapPanel) -> tuple[int, int]:
+    top = HEATMAP_GROUPED_TOP_MARGIN if panel.group_x_by else HEATMAP_TOP_MARGIN
+    return top, HEATMAP_PAGE_BOTTOM_MARGIN
+
+
+def _heatmap_base_height(panel: ICHeatmapPanel) -> int:
+    top, bottom = _heatmap_margins(panel)
+    return top + bottom
+
+
 def _heatmap_axis_identity(
     panel: ICHeatmapPanel, cell: dict[str, object]
 ) -> list[tuple[str, object, str | None]]:
@@ -396,12 +449,9 @@ def build_ic_heatmap_figure(
     voltage: float,
     measurement: str,
     withstand: str,
-    changeover_ms: float,
-    safety_factor: float,
     continuation: tuple[int, int] | None = None,
-    include_context: bool = True,
 ) -> go.Figure:
-    """Build the shared interactive/report figure for one IC screening panel."""
+    """Build the shared interactive/report plot for one IC screening panel."""
     grid = panel.cells.sort_values(["row_index", "column_index"], kind="stable")
     row_count, column_count = len(panel.row_labels), len(panel.column_labels)
     denominator = grid[panel.observation_label].to_numpy(dtype=int)
@@ -437,9 +487,16 @@ def build_ic_heatmap_figure(
             withstand=withstand,
         )
     max_label_length = max((len(label) for label in panel.column_labels), default=8)
-    column_width = max(80, min(190, max_label_length * 8))
-    figure_width = max(900, 240 + column_count * column_width)
-    figure_height = max(520, 310 + row_count * 48)
+    column_width = _heatmap_column_width(panel.column_labels)
+    figure_width = max(
+        HEATMAP_MIN_FIGURE_WIDTH,
+        HEATMAP_BASE_WIDTH + column_count * column_width,
+    )
+    top_margin, bottom_margin = _heatmap_margins(panel)
+    figure_height = max(
+        HEATMAP_MIN_FIGURE_HEIGHT,
+        top_margin + bottom_margin + row_count * HEATMAP_ROW_HEIGHT,
+    )
     title = f"{voltage:g} kV · {withstand} · {measurement} · IC screening"
     if panel.split_value is not None:
         title += f" · {panel.split_by} = {panel.split_value}"
@@ -452,16 +509,24 @@ def build_ic_heatmap_figure(
             y=y_values,
             z=heatmap_values,
             customdata=custom,
-            zmin=-1,
-            zmax=300,
+            zmin=HEATMAP_VALUE_NO_DATA,
+            zmax=HEATMAP_VALUE_MAX,
             colorscale=[
-                [0.0, "#E5E7EB"],
-                [1 / 301, "#D9EAD3"],
-                [101 / 301, "#D9EAD3"],
-                [101 / 301 + 1e-6, "#FCE8A8"],
-                [201 / 301, "#E3A622"],
-                [201 / 301 + 1e-6, "#F2B8B5"],
-                [1.0, "#C62828"],
+                [0.0, HEATMAP_COLOR_NO_DATA],
+                [_heatmap_color_position(HEATMAP_VALUE_NO_EXCEEDANCE), HEATMAP_COLOR_NO_EXCEEDANCE],
+                [_heatmap_color_position(HEATMAP_VALUE_SAFETY_BASE), HEATMAP_COLOR_NO_EXCEEDANCE],
+                [
+                    _heatmap_color_position(HEATMAP_VALUE_SAFETY_BASE)
+                    + HEATMAP_COLOR_TRANSITION_EPSILON,
+                    HEATMAP_COLOR_SAFETY_LOW,
+                ],
+                [_heatmap_color_position(HEATMAP_VALUE_ACTUAL_BASE), HEATMAP_COLOR_SAFETY_HIGH],
+                [
+                    _heatmap_color_position(HEATMAP_VALUE_ACTUAL_BASE)
+                    + HEATMAP_COLOR_TRANSITION_EPSILON,
+                    HEATMAP_COLOR_ACTUAL_LOW,
+                ],
+                [1.0, HEATMAP_COLOR_ACTUAL_HIGH],
             ],
             showscale=False,
             xgap=2,
@@ -469,13 +534,15 @@ def build_ic_heatmap_figure(
             hovertemplate="%{customdata[0]}<extra></extra>",
         )
     )
-    if panel.run_resolved or panel.y_axis not in (None, "MM element"):
+    if panel.shows_cell_percentages:
         cell_text = grid["Cell text"].fillna("—").to_numpy(dtype=str).reshape(
             row_count, column_count
         )
         for actual_exceedance, colour in ((False, "#1F2937"), (True, "#FFFFFF")):
             selected_cells = np.argwhere(
-                heatmap_values >= 200.0 if actual_exceedance else heatmap_values < 200.0
+                heatmap_values >= HEATMAP_VALUE_ACTUAL_BASE
+                if actual_exceedance
+                else heatmap_values < HEATMAP_VALUE_ACTUAL_BASE
             )
             if not len(selected_cells):
                 continue
@@ -491,24 +558,6 @@ def build_ic_heatmap_figure(
                     hoverinfo="skip",
                 )
             )
-    for label, colour in (
-        ("No exceedance", "#D9EAD3"),
-        ("Safety-only incidence (0–100%)", "#E3A622"),
-        ("Actual withstand incidence (0–100%)", "#C62828"),
-        ("No eligible data", "#E5E7EB"),
-    ):
-        figure.add_trace(
-            go.Scatter(
-                x=[None],
-                y=[None],
-                mode="markers",
-                marker={"symbol": "square", "size": 12, "color": colour},
-                name=label,
-                hoverinfo="skip",
-                showlegend=include_context,
-            )
-        )
-
     group_annotations = []
     group_gaps = []
     group_boundaries = []
@@ -562,58 +611,28 @@ def build_ic_heatmap_figure(
                 )
             start = end
 
+    governing_grid = grid["Governing cell"].fillna(False).to_numpy(dtype=bool).reshape(
+        row_count, column_count
+    )
+    governing_outlines = [
+        {
+            "type": "rect",
+            "name": "governing-cell",
+            "xref": "x",
+            "yref": "y",
+            "x0": column_index - 0.5,
+            "x1": column_index + 0.5,
+            "y0": row_index - 0.5,
+            "y1": row_index + 0.5,
+            "line": {"color": HEATMAP_COLOR_GOVERNING, "width": 3},
+            "fillcolor": "rgba(0,0,0,0)",
+            "layer": "above",
+        }
+        for row_index, column_index in np.argwhere(governing_grid)
+    ]
+
     split_text = f" · {panel.split_by} = {panel.split_value}" if panel.split_value is not None else ""
     left_margin = min(260, max(130, max((len(label) for label in panel.row_labels), default=0) * 7))
-    context_annotations = []
-    if include_context:
-        figure_height = max(620, figure_height)
-        has_cell_percentages = panel.run_resolved or panel.y_axis not in (None, "MM element")
-        if panel.run_resolved:
-            rank_point = "0.004 s (SFO)" if withstand == "SIWL" else "0.020 s (TOV)"
-            assessment_text = (
-                f"Assessment: {voltage:g} kV · {withstand} {measurement} · fixed ranked point {rank_point} · "
-                f"safety factor {safety_factor:g}. Cell colour shows the most severe exceedance state in each cell."
-            )
-        else:
-            assessment_text = (
-                f"Assessment: {voltage:g} kV · {withstand} {measurement} · "
-                f"ranked-index changeover {changeover_ms:g} ms · safety factor {safety_factor:g}. "
-                "Cell colour shows the most severe exceedance state in each cell."
-            )
-        if has_cell_percentages:
-            denominator_label = panel.observation_label[:1].lower() + panel.observation_label[1:]
-            interpretation_text = (
-                "Cell percentages: actual withstand (top), safety threshold including actual (bottom); "
-                f"denominator: {denominator_label}. Ranked index is not elapsed time."
-            )
-        else:
-            interpretation_text = (
-                "Green = no exceedance; amber = safety-only; red = actual withstand exceeded; "
-                "grey = no eligible data. Actual takes precedence. Ranked index is not elapsed time."
-            )
-        context_annotations = [
-            {
-                "x": 0,
-                "y": -0.28,
-                "xref": "paper",
-                "yref": "paper",
-                "xanchor": "left",
-                "text": assessment_text,
-                "showarrow": False,
-                "font": {"size": 12, "color": "#344054"},
-            },
-            {
-                "x": 0,
-                "y": -0.39,
-                "xref": "paper",
-                "yref": "paper",
-                "xanchor": "left",
-                "text": interpretation_text,
-                "showarrow": False,
-                "font": {"size": 11, "color": "#667085"},
-                "width": max(300, figure_width - left_margin - 30),
-            },
-        ]
     figure.update_layout(
         title={"text": title, "x": 0.02, "xanchor": "left"},
         width=figure_width,
@@ -621,29 +640,26 @@ def build_ic_heatmap_figure(
         margin={
             "l": left_margin,
             "r": 30,
-            "t": 145 if panel.group_x_by else 90,
-            "b": 250 if include_context else 88,
+            "t": top_margin,
+            "b": bottom_margin,
         },
         font={"family": "Arial, sans-serif", "size": 13, "color": "#1F2937"},
         plot_bgcolor="white",
         paper_bgcolor="white",
-        showlegend=include_context,
-        legend={
-            "orientation": "h",
-            "x": 0,
-            "y": -0.16 if include_context else -0.24,
-            "yanchor": "top",
-            "title": {"text": "Cell colour"},
-        },
-        shapes=[*group_gaps, *group_boundaries],
-        annotations=[*group_annotations, *context_annotations],
+        showlegend=False,
+        shapes=[*group_gaps, *group_boundaries, *governing_outlines],
+        annotations=group_annotations,
         uirevision=f"ic-heatmap|{voltage}|{withstand}|{measurement}{split_text}",
     )
     figure.update_xaxes(
         tickmode="array",
         tickvals=x_values,
         ticktext=list(panel.column_labels),
-        tickangle=0 if column_count <= 12 and max_label_length <= 12 else -35,
+        tickangle=(
+            0
+            if max_label_length * HEATMAP_COLUMN_WIDTH_PER_CHARACTER <= column_width
+            else -35
+        ),
         title_text="Case" if panel.x_axis == "Case" else panel.x_axis,
         showgrid=False,
         zeroline=False,

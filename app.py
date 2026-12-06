@@ -26,6 +26,13 @@ from chart_exports import export_ic_heatmap_charts_zip, export_report_charts_zip
 from data_loader import ProjectData, SourceCandidate, discover_sources, load_project_data, source_signature
 from exports import export_xlsx_bytes
 from ic_heatmaps import (
+    HEATMAP_COLOR_ACTUAL_HIGH,
+    HEATMAP_COLOR_ACTUAL_LOW,
+    HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_NO_DATA,
+    HEATMAP_COLOR_NO_EXCEEDANCE,
+    HEATMAP_COLOR_SAFETY_HIGH,
+    HEATMAP_COLOR_SAFETY_LOW,
     add_missing_envelope_exclusions,
     aggregate_ic_heatmaps,
     case_name_dimensions,
@@ -776,10 +783,11 @@ def _render_ic_heatmap_legend(
     st.markdown(
         f"""
 <div role="group" aria-label="IC heatmap legend" style="display:flex;flex-wrap:wrap;align-items:center;gap:0.55rem 1.1rem;margin:0.25rem 0 0.4rem;color:#344054;font-size:0.82rem">
-    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:#D9EAD3;border-radius:2px"></span>No exceedance</span>
-    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Safety-only incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,#FCE8A8 0%,#E3A622 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
-    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Actual withstand incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,#F2B8B5 0%,#C62828 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
-    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:#E5E7EB;border-radius:2px"></span>No eligible data</span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:{HEATMAP_COLOR_NO_EXCEEDANCE};border-radius:2px"></span>No exceedance</span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Safety-only incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,{HEATMAP_COLOR_SAFETY_LOW} 0%,{HEATMAP_COLOR_SAFETY_HIGH} 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap">Actual withstand incidence <span style="font-size:0.72rem">0%</span><span aria-hidden="true" style="display:inline-block;width:4rem;height:0.65rem;background:linear-gradient(90deg,{HEATMAP_COLOR_ACTUAL_LOW} 0%,{HEATMAP_COLOR_ACTUAL_HIGH} 100%);border-radius:3px"></span><span style="font-size:0.72rem">100%</span></span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;background:{HEATMAP_COLOR_NO_DATA};border-radius:2px"></span>No eligible data</span>
+    <span style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap"><span aria-hidden="true" style="width:0.8rem;height:0.8rem;border:2px solid {HEATMAP_COLOR_GOVERNING};box-sizing:border-box;border-radius:2px"></span>Governing cell</span>
     {percentage_note}
 </div>
         """,
@@ -1338,9 +1346,6 @@ def _render_ic_heatmaps(
             voltage=voltage,
             measurement=measurement,
             withstand=withstand,
-            changeover_ms=float(changeover_ms),
-            safety_factor=SAFETY_FACTOR,
-            include_context=False,
         )
         for panel in panels
     ]
@@ -1350,7 +1355,7 @@ def _render_ic_heatmaps(
         st.info("No heatmap cells are available for the selected structure and scope.")
     if figures:
         _render_ic_heatmap_legend(
-            show_percentages=run_resolved or y_axis not in ("None", "MM element"),
+            show_percentages=panels[0].shows_cell_percentages,
             observation_label=observation_label,
         )
 
@@ -1456,8 +1461,6 @@ def _render_ic_heatmaps(
             voltage=voltage,
             measurement=measurement,
             withstand=withstand,
-            changeover_ms=float(changeover_ms),
-            safety_factor=SAFETY_FACTOR,
         ),
         "ic_screening_heatmaps.zip",
         "application/zip",

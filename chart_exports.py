@@ -7,12 +7,30 @@ from dataclasses import replace
 from io import BytesIO
 from math import ceil
 import re
+from textwrap import wrap
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import plotly.graph_objects as go
+from PIL import Image, ImageDraw, ImageFont
 
-from ic_heatmaps import ICHeatmapPanel
-from plots import _legend_column_layout, build_ic_heatmap_figure
+from ic_heatmaps import (
+    HEATMAP_COLOR_ACTUAL_HIGH,
+    HEATMAP_COLOR_ACTUAL_LOW,
+    HEATMAP_COLOR_GOVERNING,
+    HEATMAP_COLOR_NO_DATA,
+    HEATMAP_COLOR_NO_EXCEEDANCE,
+    HEATMAP_COLOR_SAFETY_HIGH,
+    HEATMAP_COLOR_SAFETY_LOW,
+    ICHeatmapPanel,
+)
+from plots import (
+    HEATMAP_BASE_WIDTH,
+    HEATMAP_ROW_HEIGHT,
+    _heatmap_base_height,
+    _heatmap_column_width,
+    _legend_column_layout,
+    build_ic_heatmap_figure,
+)
 
 
 REPORT_PNG_WIDTH = 1800
@@ -26,6 +44,7 @@ REPORT_MARGIN_RIGHT = 40
 REPORT_MARGIN_TOP = 75
 HEATMAP_PNG_MAX_WIDTH = 2400
 HEATMAP_PNG_MAX_HEIGHT = 2000
+HEATMAP_PNG_FOOTER_HEIGHT = 120
 
 
 def prepare_report_figure(figure: go.Figure, include_curve_legend: bool) -> go.Figure:
@@ -129,11 +148,140 @@ def _filename_piece(value: object) -> str:
     return cleaned or "none"
 
 
+def _heatmap_color_rgb(value: str) -> tuple[int, int, int]:
+    return tuple(int(value[index : index + 2], 16) for index in (1, 3, 5))
+
+
+def _draw_heatmap_gradient(
+    draw: ImageDraw.ImageDraw, x: int, y: int, width: int, low: str, high: str
+) -> None:
+    start = _heatmap_color_rgb(low)
+    end = _heatmap_color_rgb(high)
+    for offset in range(width):
+        proportion = offset / max(width - 1, 1)
+        colour = tuple(
+            round(first + (last - first) * proportion)
+            for first, last in zip(start, end)
+        )
+        draw.line((x + offset, y, x + offset, y + 8), fill=colour)
+    draw.rectangle((x, y, x + width - 1, y + 8), outline="#D0D5DD")
+
+
+def _heatmap_footer_note(panel: ICHeatmapPanel) -> str:
+    if panel.shows_cell_percentages:
+        denominator = panel.observation_label[:1].lower() + panel.observation_label[1:]
+        return (
+            "Percentages: actual withstand (top), safety threshold including actual (bottom); "
+            f"denominator: {denominator}."
+        )
+    return "Cell colour shows exceedance incidence; the governing cell is outlined."
+
+
+def _append_heatmap_legend_footer(
+    image_bytes: bytes,
+    panel: ICHeatmapPanel,
+    *,
+    left_margin: int,
+    right_margin: int,
+) -> bytes:
+    """Append the page legend below a PNG without changing the plot layout."""
+    chart = Image.open(BytesIO(image_bytes)).convert("RGB")
+    width, chart_height = chart.size
+    result = Image.new(
+        "RGB", (width, chart_height + HEATMAP_PNG_FOOTER_HEIGHT), "white"
+    )
+    result.paste(chart, (0, 0))
+    draw = ImageDraw.Draw(result)
+    font = ImageFont.load_default(size=14)
+    small_font = ImageFont.load_default(size=12)
+    left = left_margin
+    right = width - right_margin
+    content_width = max(1, right - left)
+
+    def text_width(text: str, selected_font: ImageFont.ImageFont) -> int:
+        bounds = draw.textbbox((0, 0), text, font=selected_font)
+        return bounds[2] - bounds[0]
+
+    def draw_status(x: int, label: str, colour: str, *, outline: bool = False) -> int:
+        y = chart_height + 12
+        if outline:
+            draw.rectangle((x, y, x + 13, y + 13), outline=colour, width=2)
+        else:
+            draw.rectangle((x, y, x + 12, y + 12), fill=colour)
+        draw.text((x + 19, y - 1), label, font=font, fill="#344054")
+        return x + 19 + text_width(label, font) + 24
+
+    cursor = left
+    cursor = draw_status(cursor, "No exceedance", HEATMAP_COLOR_NO_EXCEEDANCE)
+    cursor = draw_status(
+        cursor, "Governing cell", HEATMAP_COLOR_GOVERNING, outline=True
+    )
+    draw_status(cursor, "No eligible data", HEATMAP_COLOR_NO_DATA)
+
+    gradient_y = chart_height + 39
+    group_gap = 18
+    group_width = max(1, (content_width - group_gap) // 2)
+
+    def draw_gradient_group(
+        x: int, label: str, low: str, high: str
+    ) -> None:
+        label_width = text_width(label, small_font)
+        zero_width = text_width("0%", small_font)
+        full_width = text_width("100%", small_font)
+        bar_width = max(42, group_width - label_width - zero_width - full_width - 30)
+        draw.text((x, gradient_y - 1), label, font=small_font, fill="#344054")
+        cursor_x = x + label_width + 7
+        draw.text((cursor_x, gradient_y - 1), "0%", font=small_font, fill="#344054")
+        cursor_x += zero_width + 5
+        _draw_heatmap_gradient(draw, cursor_x, gradient_y + 2, bar_width, low, high)
+        draw.text(
+            (cursor_x + bar_width + 5, gradient_y - 1),
+            "100%",
+            font=small_font,
+            fill="#344054",
+        )
+
+    draw_gradient_group(
+        left, "Safety-only incidence", HEATMAP_COLOR_SAFETY_LOW, HEATMAP_COLOR_SAFETY_HIGH
+    )
+    draw_gradient_group(
+        left + group_width + group_gap,
+        "Actual withstand incidence",
+        HEATMAP_COLOR_ACTUAL_LOW,
+        HEATMAP_COLOR_ACTUAL_HIGH,
+    )
+
+    note = _heatmap_footer_note(panel)
+    note_y = chart_height + 64
+    chars_per_line = max(24, content_width // 7)
+    for line_index, line in enumerate(wrap(note, width=chars_per_line)):
+        draw.text(
+            (left, note_y + line_index * 17),
+            line,
+            font=small_font,
+            fill="#667085",
+        )
+
+    output = BytesIO()
+    result.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
 def _heatmap_continuations(panel: ICHeatmapPanel) -> list[tuple[ICHeatmapPanel, tuple[int, int] | None]]:
-    max_label = max((len(label) for label in panel.column_labels), default=8)
-    column_width = max(80, min(190, max_label * 8))
-    columns_per_page = max(1, (HEATMAP_PNG_MAX_WIDTH - 240) // column_width)
-    rows_per_page = max(1, (HEATMAP_PNG_MAX_HEIGHT - 310) // 48)
+    column_width = _heatmap_column_width(panel.column_labels)
+    columns_per_page = max(
+        1,
+        (HEATMAP_PNG_MAX_WIDTH - HEATMAP_BASE_WIDTH) // column_width,
+    )
+    rows_per_page = max(
+        1,
+        (
+            HEATMAP_PNG_MAX_HEIGHT
+            - _heatmap_base_height(panel)
+            - HEATMAP_PNG_FOOTER_HEIGHT
+        )
+        // HEATMAP_ROW_HEIGHT,
+    )
     row_starts = list(range(0, len(panel.row_labels), rows_per_page))
     column_starts = list(range(0, len(panel.column_labels), columns_per_page))
     page_count = len(row_starts) * len(column_starts)
@@ -174,8 +322,6 @@ def export_ic_heatmap_charts_zip(
     voltage: float,
     measurement: str,
     withstand: str,
-    changeover_ms: float,
-    safety_factor: float,
 ) -> bytes:
     """Render only the displayed IC heatmaps, splitting oversized matrices."""
     output = BytesIO()
@@ -195,14 +341,18 @@ def export_ic_heatmap_charts_zip(
                     voltage=voltage,
                     measurement=measurement,
                     withstand=withstand,
-                    changeover_ms=changeover_ms,
-                    safety_factor=safety_factor,
                     continuation=continuation,
                 )
                 image_bytes = figure.to_image(
                     format="png",
                     width=int(figure.layout.width),
                     height=int(figure.layout.height),
+                )
+                image_bytes = _append_heatmap_legend_footer(
+                    image_bytes,
+                    page,
+                    left_margin=int(figure.layout.margin.l),
+                    right_margin=int(figure.layout.margin.r),
                 )
                 archive.writestr(f"{filename}.png", image_bytes)
     return output.getvalue()

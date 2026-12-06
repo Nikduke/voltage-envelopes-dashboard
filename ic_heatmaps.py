@@ -18,6 +18,18 @@ _NO_GROUP = "__no_group__"
 _NO_SPLIT = "__no_split__"
 SFO_RANK_INDEX_SECONDS = 0.004
 TOV_RANK_INDEX_SECONDS = 0.020
+HEATMAP_VALUE_NO_DATA = -1.0
+HEATMAP_VALUE_NO_EXCEEDANCE = 0.0
+HEATMAP_VALUE_SAFETY_BASE = 100.0
+HEATMAP_VALUE_ACTUAL_BASE = 200.0
+HEATMAP_VALUE_MAX = 300.0
+HEATMAP_COLOR_NO_DATA = "#E5E7EB"
+HEATMAP_COLOR_NO_EXCEEDANCE = "#D9EAD3"
+HEATMAP_COLOR_SAFETY_LOW = "#FCE8A8"
+HEATMAP_COLOR_SAFETY_HIGH = "#E3A622"
+HEATMAP_COLOR_ACTUAL_LOW = "#F2B8B5"
+HEATMAP_COLOR_ACTUAL_HIGH = "#C62828"
+HEATMAP_COLOR_GOVERNING = "#1D4ED8"
 
 SCREENING_COLUMNS = [
     "Measurement", "Withstand type", "Case", "MM_ID", "Un", "Run", "Assessed samples",
@@ -66,6 +78,10 @@ class ICHeatmapPanel:
     cells: pd.DataFrame
     observation_label: str = "Eligible Case × MM envelopes"
     run_resolved: bool = False
+
+    @property
+    def shows_cell_percentages(self) -> bool:
+        return self.run_resolved or self.y_axis not in (None, "MM element")
 
 
 def natural_sort_key(value: object) -> tuple[tuple[int, object], ...]:
@@ -806,8 +822,12 @@ def aggregate_ic_heatmaps(
         safety_pct = grid["Safety threshold (%)"].to_numpy(dtype=float)
         grid["Heatmap value"] = np.select(
             [denominator == 0, actual_count > 0, safety_count > 0],
-            [-1.0, 200.0 + np.nan_to_num(actual_pct), 100.0 + np.nan_to_num(safety_pct)],
-            default=0.0,
+            [
+                HEATMAP_VALUE_NO_DATA,
+                HEATMAP_VALUE_ACTUAL_BASE + np.nan_to_num(actual_pct),
+                HEATMAP_VALUE_SAFETY_BASE + np.nan_to_num(safety_pct),
+            ],
+            default=HEATMAP_VALUE_NO_EXCEEDANCE,
         )
         grid["Cell text"] = [
             "—"
