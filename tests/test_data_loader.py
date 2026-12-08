@@ -2,6 +2,7 @@ from io import BytesIO
 import gzip
 import json
 import os
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,12 +15,15 @@ from analysis import available_mms, nominal_voltages
 from ic_heatmaps import screen_run_peak_data
 from data_loader import (
     EXPORT_MANIFEST_FILENAME,
+    RESULTS_ZIP_MAX_MEMBER_BYTES,
+    RESULTS_ZIP_ROLES,
     SOURCE_ROLES,
     SourceCandidate,
     classify_filename,
     discover_sources,
     load_project_data,
     source_signature,
+    _read_csv,
 )
 from validation import compare_representative_peak_points
 
@@ -147,8 +151,34 @@ def _manifest_bytes(lg: bytes, ll: bytes, run_peaks: bytes | None = None) -> byt
     return json.dumps({"schema_version": 1, "files": files}).encode("utf-8")
 
 
+def _minimal_mm_workbook() -> bytes:
+    workbook = BytesIO()
+    pd.DataFrame(
+        [{
+            "Group": "MM_A",
+            "Un": 66.0,
+            "Um": 72.5,
+            "SDPF_LG": 70.0,
+            "SDPF_LL": 70.0,
+            "SIWL_LG": 100.0,
+            "SIWL_LL": 100.0,
+            "LIWL": 350.0,
+        }]
+    ).to_excel(workbook, sheet_name="MM_blocks", index=False)
+    return workbook.getvalue()
+
+
+def _results_zip(files: dict[str, bytes], folder: str = "Exported bundle") -> bytes:
+    return _zip({f"{folder}/{name}": content for name, content in files.items()})
+
+
 def _load_bundle(files: dict[str, bytes], *, selected_lg: int = 0):
-    archive = _zip({f"Project/{name}": value for name, value in files.items()})
+    archive_files = {f"Project/{name}": value for name, value in files.items()}
+    # Keep this helper on the legacy complete-project-ZIP route. The dedicated
+    # results-ZIP tests below exercise the stricter, manifest-locked route.
+    if not any(classify_filename(name) == "mm" for name in files):
+        archive_files["Project/Input_Data_PSCAD_Python_v11.xlsx"] = _minimal_mm_workbook()
+    archive = _zip(archive_files)
     candidates = discover_sources([("project.zip", archive)])
     selected = {
         role: (
@@ -298,7 +328,7 @@ def test_run_peak_keys_colliding_after_identity_normalization_are_blocked(identi
 
 
 def test_discovery_rejects_zip_mixed_with_individual_uploads():
-    with pytest.raises(ValueError, match="either one project ZIP or the individual"):
+    with pytest.raises(ValueError, match="either one complete project ZIP or individual"):
         discover_sources([("project.zip", _zip({})), ("LGp.csv", b"case,data")])
 
 
@@ -324,6 +354,7 @@ def test_zip_discovery_recognises_only_the_supported_run_peak_filename():
             "Project/LGp.csv": b"Time (s),Max_all\n0,10\n",
             "Project/LLp.csv": b"Time (s),Max_all\n0,11\n",
             "Project/RunEnvelopePeaks.csv.gz": b"gzip",
+            "Project/Input_Data_PSCAD_Python_v11.xlsx": b"workbook",
         }
     )
     candidates = discover_sources([("project.zip", archive)])
@@ -331,6 +362,152 @@ def test_zip_discovery_recognises_only_the_supported_run_peak_filename():
     assert [candidate.filename for candidate in candidates["ll"]] == ["LLp.csv"]
     assert [candidate.filename for candidate in candidates["run_peaks"]] == ["RunEnvelopePeaks.csv.gz"]
     assert set(candidates) == set(SOURCE_ROLES)
+
+
+def _valid_results_zip_files() -> dict[str, bytes]:
+    lg = _minimal_envelope_csv(120.0)
+    ll = _minimal_envelope_csv(110.0)
+    peaks = _minimal_run_peaks(105.0)
+    return {
+        "LGp.csv": lg,
+        "LLp.csv": ll,
+        "RunEnvelopePeaks.csv.gz": peaks,
+        EXPORT_MANIFEST_FILENAME: _manifest_bytes(lg, ll, peaks),
+    }
+
+
+@pytest.mark.parametrize("zip_first", [True, False])
+def test_results_zip_locks_all_result_candidates_and_accepts_either_upload_order(zip_first: bool):
+    files = _valid_results_zip_files()
+    archive = _results_zip(files)
+    mm = ("Input_Data_PSCAD_Python_0.11.xlsx", _minimal_mm_workbook())
+    uploads = [("anything_named.zip", archive), mm] if zip_first else [mm, ("anything_named.zip", archive)]
+
+    candidates = discover_sources(uploads)
+
+    assert all(len(candidates[role]) == 1 for role in RESULTS_ZIP_ROLES)
+    assert all(candidates[role][0].requires_exact_manifest for role in RESULTS_ZIP_ROLES)
+    assert {candidates[role][0].origin for role in RESULTS_ZIP_ROLES} == {"Results ZIP"}
+    assert candidates["mm"][0].origin == "Uploaded"
+    assert candidates["sa"] == []
+    selected = {role: roles[0] if len(roles) == 1 else None for role, roles in candidates.items()}
+    loaded = load_project_data(selected, len(candidates["manifest"]))
+    assert loaded.export_provenance_status == "verified"
+    assert loaded.run_peaks_accepted
+    assert loaded.run_peaks is not None
+    assert loaded.mm_blocks is not None
+
+
+@pytest.mark.parametrize(
+    ("members", "message"),
+    [
+        (("LGp.csv", "RunEnvelopePeaks.csv.gz", EXPORT_MANIFEST_FILENAME), "missing LLp.csv"),
+        (("LGp.csv", "LLp.csv", "RunEnvelopePeaks.csv.gz"), "missing EnvelopeExportManifest.json"),
+    ],
+)
+def test_results_zip_rejects_missing_roles(members: tuple[str, ...], message: str):
+    files = _valid_results_zip_files()
+    partial = {name: files[name] for name in members}
+    with pytest.raises(ValueError, match=message):
+        discover_sources([("renamed.zip", _results_zip(partial))])
+
+
+def test_results_zip_rejects_duplicate_roles_and_unexpected_files():
+    files = _valid_results_zip_files()
+    duplicate = dict(files)
+    duplicate["extra/LLp.csv"] = files["LLp.csv"]
+    with pytest.raises(ValueError, match="duplicate LLp.csv"):
+        discover_sources([("renamed.zip", _results_zip(duplicate))])
+
+    unexpected = dict(files)
+    unexpected["notes.txt"] = b"not part of the result contract"
+    with pytest.raises(ValueError, match="unexpected file.*notes.txt"):
+        discover_sources([("renamed.zip", _results_zip(unexpected))])
+
+
+def test_results_zip_rejects_mixed_loose_result_files_and_multiple_workbooks():
+    files = _valid_results_zip_files()
+    archive = _results_zip(files)
+    with pytest.raises(ValueError, match="Remove loose result files"):
+        discover_sources([("results.zip", archive), ("LGp.csv", files["LGp.csv"])])
+    with pytest.raises(ValueError, match="Upload one PSCAD input workbook"):
+        discover_sources(
+            [
+                ("results.zip", archive),
+                ("Input_Data_PSCAD_Python_v11.xlsx", _minimal_mm_workbook()),
+                ("Input_Data_PSCAD_Python_0.11.xlsx", _minimal_mm_workbook()),
+            ]
+        )
+    with pytest.raises(ValueError, match="only with one PSCAD input workbook and optional SA workbook"):
+        discover_sources(
+            [
+                ("results.zip", archive),
+                ("Input_Data_PSCAD_Python_v11.xlsx", _minimal_mm_workbook()),
+                ("notes.txt", b"unrecognized upload"),
+            ]
+        )
+
+
+def test_results_zip_manifest_mismatch_blocks_all_bundle_results_before_load():
+    files = _valid_results_zip_files()
+    candidates = discover_sources(
+        [
+            ("results.zip", _results_zip(files)),
+            ("Input_Data_PSCAD_Python_v11.xlsx", _minimal_mm_workbook()),
+        ]
+    )
+    selected = {role: roles[0] if len(roles) == 1 else None for role, roles in candidates.items()}
+    selected["ll"] = replace(selected["ll"], data=selected["ll"].data + b"\n")
+
+    loaded = load_project_data(selected, len(candidates["manifest"]))
+
+    assert loaded.lg is None and loaded.ll is None and loaded.run_peaks is None
+    assert loaded.export_provenance_status == "invalid"
+    assert any(issue["Code"] == "results_zip_not_verified" and issue["Blocking"] for issue in loaded.issues)
+
+
+@pytest.mark.parametrize("bad_peaks", [b"not gzip", gzip.compress(b"not,a,run,peaks\n1,2,3,4\n")])
+def test_exact_manifest_with_malformed_peaks_rejects_results_zip_without_fallback(bad_peaks: bytes):
+    files = _valid_results_zip_files()
+    files["RunEnvelopePeaks.csv.gz"] = bad_peaks
+    files[EXPORT_MANIFEST_FILENAME] = _manifest_bytes(files["LGp.csv"], files["LLp.csv"], bad_peaks)
+    candidates = discover_sources(
+        [
+            ("results.zip", _results_zip(files)),
+            ("Input_Data_PSCAD_Python_v11.xlsx", _minimal_mm_workbook()),
+        ]
+    )
+    selected = {role: roles[0] if len(roles) == 1 else None for role, roles in candidates.items()}
+
+    loaded = load_project_data(selected, len(candidates["manifest"]))
+
+    assert loaded.export_provenance_status == "verified"
+    assert loaded.lg is None and loaded.ll is None and loaded.run_peaks is None
+    assert not loaded.run_peaks_accepted
+    assert loaded.peak_match_result is not None
+    assert loaded.peak_match_result.status == "unusable"
+    assert "No representative-envelope fallback was used" in loaded.peak_match_result.message
+    assert any(issue["Code"] == "results_zip_peaks_invalid" and issue["Blocking"] for issue in loaded.issues)
+
+
+def test_results_zip_oversized_member_is_rejected_before_read(monkeypatch):
+    files = _valid_results_zip_files()
+    monkeypatch.setitem(RESULTS_ZIP_MAX_MEMBER_BYTES, "lg", 1)
+    with pytest.raises(ValueError, match="LGp.csv.*limit is 1 bytes"):
+        discover_sources([("results.zip", _results_zip(files))])
+
+
+def test_results_zip_rejects_nested_peaks_gzip_expansion_over_limit():
+    peaks = SourceCandidate(
+        "run_peaks",
+        "RunEnvelopePeaks.csv.gz",
+        "Results ZIP",
+        data=gzip.compress(b"column\n" + b"x" * 100),
+        requires_exact_manifest=True,
+        max_uncompressed_bytes=24,
+    )
+    with pytest.raises(ValueError, match="decompression limit"):
+        _read_csv(peaks)
 
 
 def test_manifest_verifies_exact_individual_and_zip_source_bytes():
@@ -455,7 +632,7 @@ def test_malformed_unsupported_duplicate_key_and_bad_digest_manifests_fail_close
     assert project.lg is not None and project.ll is not None
 
 
-def test_duplicate_manifest_candidates_are_ambiguous_and_fail_closed():
+def test_results_zip_duplicate_manifest_is_rejected_during_discovery():
     lg = _minimal_envelope_csv(120.0)
     ll = _minimal_envelope_csv(110.0)
     peaks = _minimal_run_peaks(105.0)
@@ -468,18 +645,8 @@ def test_duplicate_manifest_candidates_are_ambiguous_and_fail_closed():
         archive.writestr(f"Project/{EXPORT_MANIFEST_FILENAME}", manifest)
         with pytest.warns(UserWarning, match="Duplicate name"):
             archive.writestr(f"Project/{EXPORT_MANIFEST_FILENAME}", manifest)
-    candidates = discover_sources([("project.zip", archive_bytes.getvalue())])
-    selected = {
-        role: role_candidates[0] if len(role_candidates) == 1 else None
-        for role, role_candidates in candidates.items()
-    }
-
-    project = load_project_data(selected, len(candidates["manifest"]))
-
-    assert len(candidates["manifest"]) == 2
-    assert project.export_provenance_status == "invalid"
-    assert project.run_peaks_rejected_by_manifest
-    assert project.run_peaks is None
+    with pytest.raises(ValueError, match="duplicate EnvelopeExportManifest.json"):
+        discover_sources([("project.zip", archive_bytes.getvalue())])
 
 
 def test_missing_manifest_only_accepts_run_peaks_when_representative_points_match():
@@ -752,6 +919,70 @@ def test_05_project_zip_loads_the_011_workbook_and_current_sa_source():
     assert not any(issue["Blocking"] and issue["Area"] in {"LG CSV", "LL CSV"} for issue in project_data.issues)
     duplicate_notices = [issue for issue in project_data.issues if issue["Code"] == "exact_duplicate_rows_removed"]
     assert not duplicate_notices
+
+
+def test_07_fixture_parity_between_legacy_routes_and_verified_results_zip():
+    root = Path(__file__).resolve().parents[2] / "07_Test_data"
+    fixture = {
+        path.name: path.read_bytes()
+        for path in root.iterdir()
+        if path.is_file() and path.name in {
+            "LGp.csv",
+            "LLp.csv",
+            "RunEnvelopePeaks.csv.gz",
+            "Input_Data_PSCAD_Python_0.11.xlsx",
+            "SA.xlsx",
+        }
+    }
+
+    legacy_loose_candidates = discover_sources(list(fixture.items()))
+    legacy_loose = load_project_data(
+        {role: candidates[0] if len(candidates) == 1 else None for role, candidates in legacy_loose_candidates.items()}
+    )
+    assert legacy_loose.export_provenance_status == "absent"
+    assert legacy_loose.run_peaks_accepted
+
+    project_zip = _zip({f"Project/{name}": content for name, content in fixture.items()})
+    legacy_zip_candidates = discover_sources([("complete-project.zip", project_zip)])
+    legacy_zip = load_project_data(
+        {role: candidates[0] if len(candidates) == 1 else None for role, candidates in legacy_zip_candidates.items()}
+    )
+    assert legacy_zip.export_provenance_status == "absent"
+    assert legacy_zip.run_peaks_accepted
+    for role in ("lg", "ll", "run_peaks", "mm_blocks"):
+        assert getattr(legacy_loose, role).equals(getattr(legacy_zip, role))
+    assert legacy_loose.sa is not None and legacy_zip.sa is not None
+    assert legacy_loose.sa.curves.equals(legacy_zip.sa.curves)
+    assert legacy_loose.sa.assignments.equals(legacy_zip.sa.assignments)
+    del legacy_zip
+
+    results_files = {
+        role_name: fixture[role_name]
+        for role_name in ("LGp.csv", "LLp.csv", "RunEnvelopePeaks.csv.gz")
+    }
+    results_files[EXPORT_MANIFEST_FILENAME] = _manifest_bytes(
+        results_files["LGp.csv"],
+        results_files["LLp.csv"],
+        results_files["RunEnvelopePeaks.csv.gz"],
+    )
+    strict_candidates = discover_sources(
+        [
+            ("renamed-results-file.zip", _results_zip(results_files)),
+            ("Input_Data_PSCAD_Python_0.11.xlsx", fixture["Input_Data_PSCAD_Python_0.11.xlsx"]),
+            ("SA.xlsx", fixture["SA.xlsx"]),
+        ]
+    )
+    strict = load_project_data(
+        {role: candidates[0] if len(candidates) == 1 else None for role, candidates in strict_candidates.items()}
+    )
+    assert strict.export_provenance_status == "verified"
+    assert strict.run_peaks_accepted
+
+    for role in ("lg", "ll", "run_peaks", "mm_blocks"):
+        assert getattr(legacy_loose, role).equals(getattr(strict, role))
+    assert legacy_loose.sa is not None and strict.sa is not None
+    assert legacy_loose.sa.curves.equals(strict.sa.curves)
+    assert legacy_loose.sa.assignments.equals(strict.sa.assignments)
 
 
 def test_source_signature_changes_for_file_replacement_and_upload_content():

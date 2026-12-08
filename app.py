@@ -23,7 +23,15 @@ from analysis import (
     summary_envelope,
 )
 from chart_exports import export_ic_heatmap_charts_zip, export_report_charts_zip
-from data_loader import SOURCE_ROLES, ProjectData, SourceCandidate, discover_sources, load_project_data, source_signature
+from data_loader import (
+    RESULTS_ZIP_ROLES,
+    SOURCE_ROLES,
+    ProjectData,
+    SourceCandidate,
+    discover_sources,
+    load_project_data,
+    source_signature,
+)
 from exports import export_xlsx_bytes
 from ic_heatmaps import (
     HEATMAP_COLOR_ACTUAL_HIGH,
@@ -593,7 +601,12 @@ def _source_panel() -> tuple[ProjectData, str]:
         type=["zip", "csv", "gz", "xlsx", "xlsm", "json"],
         accept_multiple_files=True,
         key="project_files",
-        help="Upload one project ZIP or individual files: LGp.csv, LLp.csv and the PSCAD input workbook. SA.xlsx and RunEnvelopePeaks.csv.gz are optional. EnvelopeExportManifest.json verifies files exported together.",
+        help=(
+            "Upload one complete project ZIP; individual LGp.csv, LLp.csv and the PSCAD input workbook; "
+            "or a results-only ZIP containing LGp.csv, LLp.csv, RunEnvelopePeaks.csv.gz and "
+            "EnvelopeExportManifest.json, plus the PSCAD input workbook. Add the workbook before or after the ZIP. "
+            "SA.xlsx is optional. The Results ZIP requires exact manifest verification."
+        ),
     )
     upload_payload = tuple((item.name, item.getvalue()) for item in (uploaded or []))
     try:
@@ -615,8 +628,17 @@ def _source_panel() -> tuple[ProjectData, str]:
     }
     manifest_candidates = candidates["manifest"]
     selected["manifest"] = manifest_candidates[0] if len(manifest_candidates) == 1 else None
+    results_zip_uploaded = any(
+        candidate.requires_exact_manifest
+        for role in RESULTS_ZIP_ROLES
+        for candidate in candidates[role]
+    )
     if upload_payload and not any(candidates.values()):
         st.sidebar.warning("No supported project inputs were found in the uploaded files.")
+    elif results_zip_uploaded and selected["mm"] is None:
+        st.sidebar.warning(
+            "Results ZIP verified. Add the PSCAD input workbook to load the limits and enable the dashboard."
+        )
     elif upload_payload and any(selected[role] is None for role in ("lg", "ll", "mm")):
         st.sidebar.warning("Upload or select LGp.csv, LLp.csv and the PSCAD input workbook.")
     signature = source_signature(selected, manifest_candidates)

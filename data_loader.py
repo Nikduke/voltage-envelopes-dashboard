@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
+import gzip
 import json
 from pathlib import Path
 import re
@@ -33,6 +34,20 @@ EXPORT_MANIFEST_NAMES = {
     "ll": "LLp.csv",
     "run_peaks": "RunEnvelopePeaks.csv.gz",
 }
+RESULTS_ZIP_ROLES = ("lg", "ll", "run_peaks", "manifest")
+RESULTS_ZIP_MEMBER_NAMES = {**EXPORT_MANIFEST_NAMES, "manifest": EXPORT_MANIFEST_FILENAME}
+# The actual 07_Test_data result members expand to about 45.4 MiB in total.
+# These limits allow modest growth while bounding in-memory ZIP and nested-gzip reads.
+RESULTS_ZIP_MAX_ENTRIES = 16
+RESULTS_ZIP_MAX_ARCHIVE_BYTES = 96 * 1024 * 1024
+RESULTS_ZIP_MAX_TOTAL_BYTES = 96 * 1024 * 1024
+RESULTS_ZIP_MAX_MEMBER_BYTES = {
+    "lg": 64 * 1024 * 1024,
+    "ll": 64 * 1024 * 1024,
+    "run_peaks": 16 * 1024 * 1024,
+    "manifest": 1 * 1024 * 1024,
+}
+RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES = 64 * 1024 * 1024
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 SKIP_ARCHIVE_DIRS = {".git", ".venv", "__pycache__", "__macosx", "graphify-out", "templates", "tests", "docs", "exports", "uploads", "output"}
 
@@ -44,6 +59,8 @@ class SourceCandidate:
     origin: str
     path: Path | None = None
     data: bytes | None = None
+    requires_exact_manifest: bool = False
+    max_uncompressed_bytes: int | None = None
     content_digest: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -93,6 +110,42 @@ class ManifestValidationResult:
     may_compare_run_peaks: bool = False
 
 
+class _BoundedReader:
+    """Limit bytes returned from a streaming reader without materialising it."""
+
+    def __init__(self, source, limit: int, label: str) -> None:
+        self._source = source
+        self._limit = limit
+        self._label = label
+        self._read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        # Read at most one byte beyond the limit so overflow is detected while
+        # keeping the overshoot bounded, even when the parser asks for all data.
+        remaining = self._limit - self._read
+        requested = remaining + 1 if size is None or size < 0 else min(size, remaining + 1)
+        chunk = self._source.read(requested)
+        self._read += len(chunk)
+        if self._read > self._limit:
+            raise ValueError(
+                f"{self._label} expands beyond the {self._limit:,}-byte decompression limit."
+            )
+        return chunk
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self._source.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._source.closed
+
+
 def classify_filename(filename: str) -> str | None:
     name = Path(filename).name.casefold()
     if name == EXPORT_MANIFEST_FILENAME.casefold():
@@ -114,37 +167,237 @@ def classify_filename(filename: str) -> str | None:
     return None
 
 
+def _visible_zip_members(
+    archive: ZipFile,
+    *,
+    results_bundle: bool = False,
+) -> list[tuple[object, str, str | None]]:
+    """Return non-metadata members as (ZipInfo, basename, classified role)."""
+    visible: list[tuple[object, str, str | None]] = []
+    skipped_directories = {"__macosx"} if results_bundle else SKIP_ARCHIVE_DIRS
+    for member in archive.infolist():
+        normalized = member.filename.replace("\\", "/")
+        parts = Path(normalized).parts
+        if (
+            member.is_dir()
+            or normalized.startswith("~$")
+            or not parts
+            or parts[-1].startswith(".")
+            or any(part.casefold() in skipped_directories or part.startswith(".") for part in parts[:-1])
+        ):
+            continue
+        name = parts[-1]
+        visible.append((member, name, classify_filename(name)))
+    return visible
+
+
+def _read_bounded_zip_member(archive: ZipFile, member: object, role: str) -> bytes:
+    """Read one results member without allocating beyond its role-specific limit."""
+    limit = RESULTS_ZIP_MAX_MEMBER_BYTES[role]
+    member_name = member.filename.replace("\\", "/").rsplit("/", 1)[-1]
+    output = BytesIO()
+    total = 0
+    try:
+        with archive.open(member, "r") as source:
+            while True:
+                chunk = source.read(min(1024 * 1024, limit - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError(
+                        f"Results ZIP member {member_name} "
+                        f"expands beyond the {limit:,}-byte limit."
+                    )
+                output.write(chunk)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Could not read results ZIP member {member.filename}: {exc}") from exc
+    if total != member.file_size:
+        raise ValueError(
+            f"Results ZIP member {member.filename} has an inconsistent declared and actual size."
+        )
+    return output.getvalue()
+
+
+def _discover_results_zip(
+    archive: ZipFile,
+    archive_name: str,
+    members: list[tuple[object, str, str | None]],
+    archive_size: int,
+) -> dict[str, SourceCandidate]:
+    """Validate and read the strict four-member results-only archive."""
+    if archive_size > RESULTS_ZIP_MAX_ARCHIVE_BYTES:
+        raise ValueError(
+            f"Results ZIP is {archive_size:,} bytes; the compressed archive limit is "
+            f"{RESULTS_ZIP_MAX_ARCHIVE_BYTES:,} bytes."
+        )
+    if len(archive.infolist()) > RESULTS_ZIP_MAX_ENTRIES:
+        raise ValueError(
+            f"Results ZIP contains {len(archive.infolist())} entries; "
+            f"the limit is {RESULTS_ZIP_MAX_ENTRIES}."
+        )
+
+    by_role: dict[str, list[tuple[object, str]]] = {role: [] for role in RESULTS_ZIP_ROLES}
+    unexpected: list[str] = []
+    for member, name, role in members:
+        if role in by_role:
+            by_role[role].append((member, name))
+        else:
+            unexpected.append(name)
+
+    missing = [role for role in RESULTS_ZIP_ROLES if not by_role[role]]
+    duplicate = [role for role in RESULTS_ZIP_ROLES if len(by_role[role]) > 1]
+    if missing or duplicate:
+        details = []
+        if missing:
+            details.append("missing " + ", ".join(RESULTS_ZIP_MEMBER_NAMES[role] for role in missing))
+        if duplicate:
+            details.append("duplicate " + ", ".join(RESULTS_ZIP_MEMBER_NAMES[role] for role in duplicate))
+        raise ValueError(
+            "Results ZIP is incomplete or ambiguous (" + "; ".join(details) + "). "
+            "It must contain exactly one LGp.csv, LLp.csv, RunEnvelopePeaks.csv.gz, "
+            "and EnvelopeExportManifest.json."
+        )
+    if unexpected:
+        raise ValueError(
+            "Results ZIP contains unexpected file(s): " + ", ".join(sorted(unexpected)) + ". "
+            "Keep only LGp.csv, LLp.csv, RunEnvelopePeaks.csv.gz, and EnvelopeExportManifest.json in it."
+        )
+
+    selected_members: dict[str, object] = {}
+    declared_total = 0
+    for role in RESULTS_ZIP_ROLES:
+        member, name = by_role[role][0]
+        expected_name = RESULTS_ZIP_MEMBER_NAMES[role]
+        if name.casefold() != expected_name.casefold():
+            raise ValueError(
+                f"Results ZIP must use the canonical member name {expected_name}; found {name}."
+            )
+        limit = RESULTS_ZIP_MAX_MEMBER_BYTES[role]
+        if member.file_size > limit:
+            raise ValueError(
+                f"Results ZIP member {expected_name} is {member.file_size:,} bytes; "
+                f"the limit is {limit:,} bytes."
+            )
+        declared_total += member.file_size
+        selected_members[role] = member
+
+    if declared_total > RESULTS_ZIP_MAX_TOTAL_BYTES:
+        raise ValueError(
+            f"Results ZIP expands to {declared_total:,} bytes; "
+            f"the total uncompressed limit is {RESULTS_ZIP_MAX_TOTAL_BYTES:,} bytes."
+        )
+
+    candidates: dict[str, SourceCandidate] = {}
+    for role in RESULTS_ZIP_ROLES:
+        member = selected_members[role]
+        name = RESULTS_ZIP_MEMBER_NAMES[role]
+        content = _read_bounded_zip_member(archive, member, role)
+        candidates[role] = SourceCandidate(
+            role,
+            name,
+            "Results ZIP",
+            data=content,
+            requires_exact_manifest=True,
+            max_uncompressed_bytes=(
+                RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES if role == "run_peaks" else None
+            ),
+        )
+
+    selected = {role: candidates.get(role) for role in SOURCE_ROLES}
+    manifest_result = _manifest_validation(selected, 1)
+    if manifest_result.status != "verified" or not manifest_result.run_peaks_verified:
+        raise ValueError(
+            f"{archive_name} was not accepted as a results ZIP because exact manifest verification failed: "
+            f"{manifest_result.message}"
+        )
+    return candidates
+
+
 def discover_sources(
     uploads: list[tuple[str, bytes]] | None = None,
 ) -> dict[str, list[SourceCandidate]]:
-    """Find supported inputs from one ZIP or a set of separately uploaded files."""
+    """Discover a legacy source set or a verified results ZIP with loose workbooks."""
     candidates: dict[str, list[SourceCandidate]] = {role: [] for role in SOURCE_ROLES}
     uploaded_files = list(uploads or [])
     zip_files = [(filename, data) for filename, data in uploaded_files if Path(filename).suffix.casefold() == ".zip"]
-    if len(zip_files) > 1 or (zip_files and len(uploaded_files) > 1):
-        raise ValueError("Upload either one project ZIP or the individual CSV/XLSX files, not both.")
+    if len(zip_files) > 1:
+        raise ValueError("Upload only one ZIP archive at a time.")
 
-    for filename, data in uploaded_files:
-        if Path(filename).suffix.casefold() == ".zip":
-            try:
-                with ZipFile(BytesIO(data)) as archive:
-                    for member in archive.infolist():
-                        parts = Path(member.filename.replace("\\", "/")).parts
-                        if (
-                            member.is_dir()
-                            or member.filename.startswith("~$")
-                            or any(part.casefold() in SKIP_ARCHIVE_DIRS or part.startswith(".") for part in parts[:-1])
-                        ):
-                            continue
-                        member_name = Path(member.filename).name
-                        role = classify_filename(member_name)
+    if zip_files:
+        filename, data = zip_files[0]
+        loose_files = [
+            (loose_name, loose_data, classify_filename(loose_name))
+            for loose_name, loose_data in uploaded_files
+            if Path(loose_name).suffix.casefold() != ".zip"
+        ]
+        try:
+            with ZipFile(BytesIO(data)) as archive:
+                members = _visible_zip_members(archive)
+                results_members = _visible_zip_members(archive, results_bundle=True)
+                role_counts = {role: 0 for role in SOURCE_ROLES}
+                for _, _, role in members:
+                    if role in role_counts:
+                        role_counts[role] += 1
+
+                has_mm_workbook = role_counts["mm"] > 0
+                has_result_members = any(
+                    role in RESULTS_ZIP_ROLES for _, _, role in results_members
+                )
+                if not has_mm_workbook and has_result_members:
+                    loose_result_roles = [
+                        loose_name
+                        for loose_name, _, role in loose_files
+                        if role in RESULTS_ZIP_ROLES
+                    ]
+                    if loose_result_roles:
+                        raise ValueError(
+                            "A Results ZIP already contains the LG, LL, run-peaks and manifest files. "
+                            "Remove loose result files; upload only the PSCAD input workbook and optional SA workbook with it."
+                        )
+                    unsupported_loose_roles = [
+                        loose_name
+                        for loose_name, _, role in loose_files
+                        if role not in {"mm", "sa"}
+                    ]
+                    if unsupported_loose_roles:
+                        raise ValueError(
+                            "A Results ZIP can be combined only with one PSCAD input workbook and optional SA workbook; "
+                            "remove: " + ", ".join(unsupported_loose_roles) + "."
+                        )
+                    if sum(role == "mm" for _, _, role in loose_files) > 1:
+                        raise ValueError("Upload one PSCAD input workbook with a Results ZIP.")
+                    if sum(role == "sa" for _, _, role in loose_files) > 1:
+                        raise ValueError("Upload at most one SA workbook with a Results ZIP.")
+
+                    result_candidates = _discover_results_zip(archive, filename, results_members, len(data))
+                    for role, candidate in result_candidates.items():
+                        candidates[role].append(candidate)
+                    for loose_name, loose_data, role in loose_files:
+                        if role in {"mm", "sa"}:
+                            candidates[role].append(
+                                SourceCandidate(role, Path(loose_name).name, "Uploaded", data=bytes(loose_data))
+                            )
+                else:
+                    if loose_files:
+                        raise ValueError(
+                            "Upload either one complete project ZIP or individual CSV/XLSX files, not both. "
+                            "A complete project ZIP cannot be mixed with loose workbooks."
+                        )
+                    for member, member_name, role in members:
                         if role:
                             candidates[role].append(
                                 SourceCandidate(role, member_name, "Project ZIP", data=archive.read(member))
                             )
-            except BadZipFile as exc:
-                raise ValueError(f"{filename} is not a valid ZIP archive.") from exc
-            continue
+        except BadZipFile as exc:
+            raise ValueError(f"{filename} is not a valid ZIP archive or contains a corrupt member.") from exc
+        for role in candidates:
+            candidates[role].sort(key=lambda candidate: (candidate.filename.casefold(), candidate.origin))
+        return candidates
+
+    for filename, data in uploaded_files:
         role = classify_filename(filename)
         if role:
             candidates[role].append(SourceCandidate(role, Path(filename).name, "Uploaded", data=bytes(data)))
@@ -323,6 +576,21 @@ def _read_csv(candidate: SourceCandidate) -> pd.DataFrame:
     compression = "gzip" if candidate.filename.casefold().endswith(".gz") else "infer"
     if candidate.path is not None:
         return pd.read_csv(candidate.path, compression=compression)
+    if candidate.max_uncompressed_bytes is not None:
+        source = BytesIO(candidate.data or b"")
+        try:
+            with gzip.GzipFile(fileobj=source, mode="rb") as compressed:
+                bounded = _BoundedReader(
+                    compressed,
+                    candidate.max_uncompressed_bytes,
+                    candidate.filename,
+                )
+                try:
+                    return pd.read_csv(bounded, compression=None)
+                finally:
+                    bounded.close()
+        except (OSError, EOFError, gzip.BadGzipFile) as exc:
+            raise ValueError(f"Could not decompress {candidate.filename}: {exc}") from exc
     return pd.read_csv(BytesIO(candidate.data or b""), compression=compression)
 
 
@@ -368,6 +636,39 @@ def load_project_data(
     manifest_result = _manifest_validation(selected, manifest_candidate_count)
     data.export_provenance_status = manifest_result.status
     data.export_provenance_message = manifest_result.message
+
+    strict_results = [
+        candidate
+        for role in RESULTS_ZIP_ROLES
+        if (candidate := selected.get(role)) is not None and candidate.requires_exact_manifest
+    ]
+    if strict_results:
+        strict_origin = strict_results[0].origin
+        complete_locked_set = all(
+            selected.get(role) is not None
+            and selected[role].requires_exact_manifest
+            and selected[role].origin == strict_origin
+            for role in RESULTS_ZIP_ROLES
+        )
+        if (
+            not complete_locked_set
+            or manifest_candidate_count != 1
+            or manifest_result.status != "verified"
+            or not manifest_result.run_peaks_verified
+        ):
+            message = (
+                "The Results ZIP was not accepted because its four result members and exact export manifest "
+                "are not all selected and verified. Re-upload the original ZIP; run-level heatmaps and "
+                "representative results from this bundle are blocked."
+            )
+            data.export_provenance_status = "invalid"
+            data.export_provenance_message = message
+            data.run_peaks_rejected_by_manifest = True
+            data.issues.append(
+                make_issue("Error", "Results ZIP", "results_zip_not_verified", message, blocking=True)
+            )
+            return data
+
     if data.export_provenance_status == "invalid":
         data.run_peaks_rejected_by_manifest = selected.get("run_peaks") is not None
         data.issues.append(
@@ -534,4 +835,35 @@ def load_project_data(
         data.issues.extend(validate_sa_compatibility(data.sa, data.mm_blocks))
 
     data.issues.extend(validate_cross_sources(data.lg, data.ll, data.mm_blocks, data.input_meta))
+    if strict_results and (
+        data.run_peaks is None
+        or any(
+            issue.get("Area") == "Run envelope peaks" and issue.get("Blocking")
+            for issue in data.issues
+        )
+    ):
+        peak_problem = next(
+            (
+                str(issue["Message"])
+                for issue in data.issues
+                if issue.get("Area") == "Run envelope peaks" and issue.get("Blocking")
+            ),
+            "The exact gzip member could not be loaded as a valid run-peaks table.",
+        )
+        message = (
+            "The Results ZIP was rejected because its manifest-matched run-peaks member is malformed or invalid. "
+            f"No representative-envelope fallback was used. {peak_problem}"
+        )
+        data.lg = None
+        data.ll = None
+        data.run_peaks = None
+        data.run_peaks_accepted = False
+        data.issues.append(
+            make_issue("Error", "Results ZIP", "results_zip_peaks_invalid", message, blocking=True)
+        )
+        data.peak_match_result = PeakMatchResult(
+            "unusable",
+            message,
+            warning_message=message,
+        )
     return data

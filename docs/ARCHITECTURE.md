@@ -3,8 +3,8 @@
 ## Data flow
 
 ```text
-One session ZIP or individual-file upload
-    -> data_loader.py (in-memory discovery and strict role matching for LGp, LLp, MM, optional SA/run-peaks and optional export manifest)
+One complete project ZIP, one strict results-only ZIP plus loose workbooks, or loose legacy uploads
+    -> data_loader.py (in-memory discovery; strict Results ZIP member/cap/manifest validation; legacy role discovery)
     -> source discovery cache (uploaded file bytes)
     -> project-data cache (selected source content signature)
     -> validation.py (CSV, MM_blocks and cross-source findings)
@@ -20,7 +20,7 @@ One session ZIP or individual-file upload
 
 ## Module responsibilities
 
-- `data_loader.py` recognizes `LGp.csv`, `LLp.csv`, both `Input_Data_PSCAD_Python_v11*.xlsx` and `Input_Data_PSCAD_Python_0.11*.xlsx`, new-format `SA.xlsx`/`SA_*.xlsx`, optional `RunEnvelopePeaks.csv.gz`, and optional `EnvelopeExportManifest.json`. It reads ZIP members or individual uploads in memory, removes exact duplicate CSV rows while retaining a validation warning, rejects mixing the two input modes and never scans a local folder. Excel reads use context managers. Uploaded-content digests key source identity. The manifest validator strictly parses schema version 1 and binds selected LG/LL/optional peaks roles to exact bytes, including compressed gzip bytes.
+- `data_loader.py` recognizes `LGp.csv`, `LLp.csv`, both `Input_Data_PSCAD_Python_v11*.xlsx` and `Input_Data_PSCAD_Python_0.11*.xlsx`, new-format `SA.xlsx`/`SA_*.xlsx`, optional `RunEnvelopePeaks.csv.gz`, and optional `EnvelopeExportManifest.json`. It preserves three routes: loose legacy uploads (including representative-point fallback), a complete project ZIP (same legacy behavior), and a results-only ZIP plus loose PSCAD/optional SA workbook. The strict route accepts exactly one canonical LG, LL, peaks gzip and manifest role, rejects unexpected visible file members, duplicate/missing result roles and loose result files, locks all result candidates to that ZIP, and requires exact schema-v1 manifest verification. The strict route has 96 MiB compressed-archive and aggregate required-result-member caps, a 16-entry cap, per-member caps and a 64 MiB nested-gzip expansion cap; it reads ZIP members in bounded chunks and parses peaks through one bounded gzip stream without extracting to disk. It removes exact duplicate CSV rows while retaining a validation warning. Excel reads use context managers. Uploaded-content digests key source identity.
 - `validation.py` reports missing input and source integrity findings. Blocking LG/LL or invalid supplied run-peaks CSV errors suppress the affected chart or heatmap mode. A present but invalid/ambiguous manifest is a nonblocking warning: it rejects the companion so valid representative data remain usable. No manifest preserves the legacy unverified workflow. SA source errors disable that SA input without blocking envelope/IC use.
 - `analysis.py` filters exact Case/MM/index selections, computes pointwise maxima, and calculates ranked-index exceedances. The All envelopes view calculates the full, SFO (`Index_s < 0.020 s`) and TOV (`Index_s >= 0.020 s`) IC comparisons together for each measurement, including part-specific over-limit areas, then reuses those results for tables and workbook output.
 - `limits.py` holds the shared MM_blocks IC formula, project changeover/margin constants and `IC_LIMIT_TOLERANCE_KV` (`1e-9 kV`). All envelopes and both source-specific heatmap screeners use that exact tolerance while preserving their existing strict-comparison order; LG and LL columns remain independent.
@@ -39,6 +39,10 @@ One session ZIP or individual-file upload
 `data_loader.py` is the only raw-input validation and normalization boundary for RunEnvelopePeaks. It trims Case/MM identities, converts Run and metric values, and blocks duplicate keys both before and after canonicalization. `validation.py` assumes this prepared source, builds one Case/Run/MM index, and matches only the fixed LG/LL rank rows; it does not copy and re-normalize the full peak table.
 
 ## Deployment and performance
+
+### Results ZIP-specific limits
+
+The strict Results ZIP route requires four exact result roles from one archive and byte verification by its manifest before the route's result candidates are returned or loaded. It never uses the legacy numeric fallback. The archived results stay in memory and are not extracted. Safety caps are: 96 MiB compressed archive, at most 16 ZIP entries, 96 MiB aggregate expanded size across the four required result members, 64 MiB per LG/LL CSV, 16 MiB for the compressed `RunEnvelopePeaks.csv.gz` member, 1 MiB for the manifest, and 64 MiB decompressed for the nested peaks gzip. The current `07_Test_data` bundle uses a 3,244,117-byte outer ZIP for 47,572,014 bytes of source members before outer compression. These caps protect individual input paths; they do not cap aggregate process RSS, pandas expansion or multi-session cache memory. Community Cloud headroom above the tested fixture has not been measured.
 
 `.streamlit/config.toml` enables headless hosting and leaves network binding to the host. For local use, `run_app.bat` selects the first available port from 8501–8510, starts a fresh foreground server in the visible command window, and opens the browser. The window shows server logs and owns Ctrl+C shutdown; closing the browser tab does not stop the process. The launcher does not reconnect to or reuse an older server. User uploads remain in Streamlit session state and are not written to the app folder.
 

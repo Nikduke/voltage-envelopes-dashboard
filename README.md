@@ -20,23 +20,21 @@ If Community Cloud reports an `ImportError` for a helper imported from another p
 
 ## Load project inputs
 
-In the sidebar, upload either **one project ZIP** or the usual individual source files:
+Choose one of the three supported input routes in the sidebar:
 
-- `LGp.csv`
-- `LLp.csv`
-- `Input_Data_PSCAD_Python_v11*.xlsx` or `Input_Data_PSCAD_Python_0.11*.xlsx` with an `MM_blocks` sheet
-- optionally `SA.xlsx` or `SA_*.xlsx`
-- optionally `RunEnvelopePeaks.csv.gz` for run-resolved IC Heatmaps
-- optionally `EnvelopeExportManifest.json` to verify that selected LG/LL files and the companion belong to one export
+1. **Loose legacy files:** upload `LGp.csv`, `LLp.csv` and one `Input_Data_PSCAD_Python_v11*.xlsx` or `Input_Data_PSCAD_Python_0.11*.xlsx` workbook containing `MM_blocks`. You may also upload `SA.xlsx`/`SA_*.xlsx`, `RunEnvelopePeaks.csv.gz` and `EnvelopeExportManifest.json`. Existing role selection, manifest verification and eligible numeric peak-matching fallback are retained.
+2. **Complete project ZIP (legacy):** upload one ZIP in the existing project format. It retains the same legacy loading and peak-validation behavior as loose uploads. Do not add loose workbooks or result files alongside this ZIP.
+3. **Results-only ZIP (new):** upload one ZIP containing exactly one each of `LGp.csv`, `LLp.csv`, `RunEnvelopePeaks.csv.gz` and `EnvelopeExportManifest.json`, then upload one supported PSCAD input workbook separately. A loose `SA.xlsx`/`SA_*.xlsx` is optional. The ZIP and workbooks can be uploaded in either order. All result roles are locked to that ZIP and its manifest must verify the exact result bytes; this route never uses legacy numeric fallback. Extra, missing or duplicate result roles, unexpected visible ZIP file members, loose result files, multiple ZIPs or ambiguous workbooks are rejected. If the ZIP is valid but the PSCAD input workbook is missing, the app asks for it and keeps analysis charts hidden.
 
-The app reads uploads in memory. Do not combine a ZIP with individual files in the same upload. If several candidates match one source role, choose the intended file in the sidebar. Use the uploader's X beside a file to remove it; a changed upload set is loaded and validated automatically. There is no local or server-folder source.
+All uploads are read in memory and are not extracted to disk. On legacy routes, if more than one candidate matches a role, select the intended source in the sidebar. Use the uploader's X beside a file to remove it; a changed upload set is loaded and validated automatically. There is no local or server-folder input.
 
-The manifest is the exact byte-level check for LG/LL and, when listed, the compressed `RunEnvelopePeaks.csv.gz`. If no manifest is supplied—or a structurally valid manifest verifies LG/LL but not the gzip—the app compares all finite LG/LL `Max_all` points at ranked indices 0.004 s and 0.020 s with the corresponding SFO/TOV peaks by Case, Run and MM. The exporter’s 0.1 kV rounding is applied before comparison. Only a complete match enables run-resolved heatmaps; it does not upgrade export provenance to manifest-verified. Malformed/ambiguous manifests or mismatched LG/LL bytes block run-resolved use. When a supplied gzip cannot be matched, one warning appears above the tabs on every view, and IC Heatmaps uses the representative-envelope mode. The detailed reason and counts appear under Data & references → Validation. With no gzip, the usual CSV-only workflow has no peak-check warning.
+For legacy routes, the manifest is the exact byte-level check for LG/LL and, when listed, `RunEnvelopePeaks.csv.gz`. If no manifest is supplied, or a valid manifest verifies LG/LL but not the peaks gzip, the app compares finite LG/LL `Max_all` points at ranked indices 0.004 s and 0.020 s with the corresponding SFO/TOV peaks by Case, Run and MM. It applies the exporter's 0.1 kV rounding. Only a complete match enables run-resolved heatmaps; it does not upgrade provenance to manifest-verified. Malformed or ambiguous manifests and mismatched LG/LL bytes block run-resolved use. A supplied legacy gzip that cannot be matched produces one warning above the tabs and leaves IC Heatmaps in representative-envelope mode; details and counts are under **Data & references → Validation**. The usual legacy CSV-only workflow has no peak-check warning when no gzip is supplied. The new Results-only ZIP route instead requires exact manifest verification and rejects malformed or invalid peaks without falling back.
+
+The Results-only ZIP route applies additional safety caps: 96 MiB compressed archive; 16 ZIP entries; 96 MiB aggregate expanded size across the four required result members; 64 MiB each for LG and LL; 16 MiB for the compressed peaks member; 1 MiB for the manifest; and 64 MiB for the nested peaks gzip after decompression. Exceeding a cap rejects that route. These caps do not guarantee that every in-limit project fits every host's total memory: source bytes, parsed DataFrames and Streamlit caches also consume memory. Community Cloud peak memory headroom above the tested fixture has not been measured; see [DATA_CONTRACT.md](docs/DATA_CONTRACT.md) before raising limits.
 
 On a fresh start, the sidebar stays upload-only until non-empty LG, LL and MM data have loaded. Voltage, IC, SA and envelope controls appear after the required project inputs are ready.
 
 An SA workbook needs only `SA_Curves` (`Duration_s` plus one column per SA curve) and `MM_Assignment` (`MM_ID`, `SA_ID`). `SA_Types` and calculation helper sheets are optional and ignored. An SA curve's voltage class comes from joining its MM assignment to `MM_blocks.Group` and reading that row's `Un`. The selector shows curves mapped to the selected voltage; curves mapped to selected MM points are checked by default, and other curves at that voltage can be selected too.
-
 ## Dashboard views
 
 - **Summary** is the main view. It plots the pointwise maximum LG and LL envelopes over the selected Cases and MM points.

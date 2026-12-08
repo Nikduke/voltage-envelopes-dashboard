@@ -72,6 +72,19 @@ def _project_zip(files: dict[str, bytes] | None = None) -> bytes:
     return archive.getvalue()
 
 
+def _results_zip(files: dict[str, bytes], *, folder: str = "renamed bundle") -> bytes:
+    archive = BytesIO()
+    with ZipFile(archive, "w", ZIP_DEFLATED) as results:
+        for filename in (
+            "LGp.csv",
+            "LLp.csv",
+            "RunEnvelopePeaks.csv.gz",
+            "EnvelopeExportManifest.json",
+        ):
+            results.writestr(f"{folder}/{filename}", files[filename])
+    return archive.getvalue()
+
+
 def _run_peak_csv(*, fault_mapping: bool = True) -> bytes:
     rows = pd.DataFrame(
         [
@@ -266,6 +279,51 @@ def test_manifest_verified_run_peaks_are_used_and_verified_status_is_shown():
     at.session_state["primary_tabs"] = "Data & references"
     at.run(timeout=30)
     assert any("Export manifest verified" in item.value for item in at.caption)
+
+
+def test_standalone_results_zip_prompts_for_pscad_input_and_shows_no_charts():
+    files = _matched_peak_project_files()
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
+    uploads = [("renamed-results.zip", _results_zip(files), "application/zip")]
+
+    at = _run_app_with_uploads(uploads, timeout=30)
+
+    assert not at.exception
+    assert not at.get("plotly_chart")
+    assert any(
+        "Results ZIP verified. Add the PSCAD input workbook" in item.value
+        for item in at.sidebar.warning
+    )
+    assert not at.sidebar.get("pills")
+    assert not any(
+        item.key in {"source_lg", "source_ll", "source_mm", "source_run_peaks"}
+        for item in at.get("selectbox")
+    )
+
+
+@pytest.mark.parametrize("zip_first", [True, False])
+def test_results_zip_plus_loose_input_loads_in_either_upload_order(zip_first: bool):
+    files = _matched_peak_project_files()
+    files["EnvelopeExportManifest.json"] = _export_manifest(files)
+    results_upload = ("renamed-results.zip", _results_zip(files), "application/zip")
+    workbook_upload = (
+        "Input_Data_PSCAD_Python_v11.xlsx",
+        files["Input_Data_PSCAD_Python_v11.xlsx"],
+        "application/octet-stream",
+    )
+    uploads = [results_upload, workbook_upload] if zip_first else [workbook_upload, results_upload]
+
+    at = _run_app_with_uploads(uploads, timeout=30)
+
+    assert not at.exception
+    assert not at.sidebar.warning
+    assert not at.warning
+    assert len(at.get("plotly_chart")) == 2
+    at.session_state["primary_tabs"] = "Data & references"
+    at.run(timeout=30)
+    source_rows = at.get("dataframe")[0].value
+    assert source_rows.loc[source_rows["Input"] == "Envelope export manifest", "Status"].iloc[0] == "Verified"
+    assert source_rows.loc[source_rows["Input"] == "Run-resolved envelope peaks", "Status"].iloc[0] == "Loaded — manifest verified"
 
 
 def test_numeric_peak_match_status_is_only_in_validation_and_has_no_success_banner():

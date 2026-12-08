@@ -1,5 +1,12 @@
 # Changelog and deferred work
 
+## 2026-12-08 - accept the strict Dashboard Results ZIP
+
+- Add a third input route: one results-only ZIP plus one loose supported PSCAD input workbook and optional SA workbook, accepted in either upload order. Keep loose legacy and complete-project-ZIP behavior, including the existing numerical peak fallback.
+- Classify result roles from ZIP member content, lock the four results to one archive, require exactly one canonical LG/LL/peaks gzip/manifest, and reject missing/duplicate/unexpected roles, mixed loose result files, multiple ZIPs and ambiguous workbook inputs. Exact schema-v1 manifest verification is required before the Results ZIP route is accepted; that route never uses legacy numeric fallback.
+- Add bounded ZIP-member reads and a single-pass capped stream for nested peaks-gzip parsing. Record limits and unmeasured hosted memory headroom in [DATA_CONTRACT.md](DATA_CONTRACT.md).
+- Update the uploader guidance and missing-PSCAD-workbook prompt. Add route, integrity, cap, legacy and real `07_Test_data` parity regressions; results are recorded in [VALIDATION.md](VALIDATION.md).
+
 ## 2026-12-06 — simplify representative peak matching
 
 - Normalize and verify Case/Run/MM key uniqueness once at the loader boundary, including collisions exposed by identity normalization.
