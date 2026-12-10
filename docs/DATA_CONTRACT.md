@@ -121,3 +121,34 @@ The user-facing Streamlit upload limit is also constrained by `.streamlit/config
 ## Traceability
 
 Requirement IDs, source evidence, implementing modules and regression/browser checks are mapped in [TRACEABILITY.md](TRACEABILITY.md).
+
+
+### Optional Sustained SDPF results (manifest version 2)
+
+A results-only ZIP may include the additional, already-gzipped member
+`SustainedSDPF.csv.gz`. Version 2 retains the v1 core entries and adds
+`files.sustained_sdpf` with the exact filename and SHA-256 digest. The same
+manifest can verify the companion in a complete project ZIP or loose uploads.
+Version 1 and uploads without the optional file retain ranked screening.
+A missing, malformed or mismatched optional companion disables Sustained SDPF
+without invalidating otherwise verified core data. Duplicate ZIP entries and
+outer ZIP resource-limit violations remain rejected. Exceeding the nested
+sustained-gzip limit disables only Sustained SDPF. The companion uses the same
+16 MiB compressed and 64 MiB nested decompression limits as the peaks file;
+the existing 96 MiB aggregate ZIP limit still applies.
+
+The ordered columns are
+`Case,Run,Fault_type,MM_ID,Measurement,Status,SDPF_kV_peak,Safety_kV_peak,Minimum_duration_ms,Frequency_Hz,Method_version,Phase,Episode_start_s,Episode_duration_s,Episode_peak_kV`.
+Each unique Case/Run/MM has one record per LG and LL, covering every ranked
+identity and any chronological-only identities. Status is `actual`, `margin`,
+`clear` or `not_assessed`; method is `chronological_peak_v1`. Positive limits,
+frequency and duration are required for assessed records. Phase/pair and
+episode values appear only for qualifying records and describe the same
+episode. Event time is physical simulation time, not a ranked index.
+
+The dashboard compares each selected assessed row's effective thresholds
+with the exact MM's workbook-derived SDPF and safety threshold. A mismatch
+disables Sustained for that selection, rather than discarding the affected
+observations. The dashboard never changes the Analyser classification or
+re-qualifies its episodes. Only assessed records, including `clear`, are counted
+in the denominator. `not_assessed` records are shown in the exclusions.

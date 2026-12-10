@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from io import BytesIO
 import gzip
@@ -27,7 +27,9 @@ from validation import (
 )
 
 
-SOURCE_ROLES = ("lg", "ll", "mm", "sa", "run_peaks", "manifest")
+from sustained_sdpf_import import SUSTAINED_FILENAME, validate_sustained_sdpf
+
+SOURCE_ROLES = ("lg", "ll", "mm", "sa", "run_peaks", "sustained_sdpf", "manifest")
 EXPORT_MANIFEST_FILENAME = "EnvelopeExportManifest.json"
 EXPORT_MANIFEST_NAMES = {
     "lg": "LGp.csv",
@@ -35,7 +37,7 @@ EXPORT_MANIFEST_NAMES = {
     "run_peaks": "RunEnvelopePeaks.csv.gz",
 }
 RESULTS_ZIP_ROLES = ("lg", "ll", "run_peaks", "manifest")
-RESULTS_ZIP_MEMBER_NAMES = {**EXPORT_MANIFEST_NAMES, "manifest": EXPORT_MANIFEST_FILENAME}
+RESULTS_ZIP_MEMBER_NAMES = {**EXPORT_MANIFEST_NAMES, "manifest": EXPORT_MANIFEST_FILENAME, "sustained_sdpf": SUSTAINED_FILENAME}
 # The actual 07_Test_data result members expand to about 45.4 MiB in total.
 # These limits allow modest growth while bounding in-memory ZIP and nested-gzip reads.
 RESULTS_ZIP_MAX_ENTRIES = 16
@@ -46,6 +48,7 @@ RESULTS_ZIP_MAX_MEMBER_BYTES = {
     "ll": 64 * 1024 * 1024,
     "run_peaks": 16 * 1024 * 1024,
     "manifest": 1 * 1024 * 1024,
+    "sustained_sdpf": 16 * 1024 * 1024,
 }
 RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES = 64 * 1024 * 1024
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -100,6 +103,8 @@ class ProjectData:
     run_peaks_rejected_by_manifest: bool = False
     run_peaks_accepted: bool = False
     peak_match_result: PeakMatchResult | None = None
+    sustained_sdpf: pd.DataFrame | None = None
+    sustained_sdpf_message: str = ""
 
 
 @dataclass(frozen=True)
@@ -108,6 +113,8 @@ class ManifestValidationResult:
     message: str
     run_peaks_verified: bool = False
     may_compare_run_peaks: bool = False
+    sustained_sdpf_verified: bool = False
+    sustained_sdpf_message: str = ""
 
 
 class _BoundedReader:
@@ -150,6 +157,8 @@ def classify_filename(filename: str) -> str | None:
     name = Path(filename).name.casefold()
     if name == EXPORT_MANIFEST_FILENAME.casefold():
         return "manifest"
+    if name == SUSTAINED_FILENAME.casefold():
+        return "sustained_sdpf"
     if name == "runenvelopepeaks.csv.gz":
         return "run_peaks"
     stem = Path(name).stem
@@ -227,7 +236,7 @@ def _discover_results_zip(
     members: list[tuple[object, str, str | None]],
     archive_size: int,
 ) -> dict[str, SourceCandidate]:
-    """Validate and read the strict four-member results-only archive."""
+    """Validate the four core members and the optional sustained companion."""
     if archive_size > RESULTS_ZIP_MAX_ARCHIVE_BYTES:
         raise ValueError(
             f"Results ZIP is {archive_size:,} bytes; the compressed archive limit is "
@@ -239,7 +248,7 @@ def _discover_results_zip(
             f"the limit is {RESULTS_ZIP_MAX_ENTRIES}."
         )
 
-    by_role: dict[str, list[tuple[object, str]]] = {role: [] for role in RESULTS_ZIP_ROLES}
+    by_role: dict[str, list[tuple[object, str]]] = {role: [] for role in RESULTS_ZIP_MEMBER_NAMES}
     unexpected: list[str] = []
     for member, name, role in members:
         if role in by_role:
@@ -248,7 +257,7 @@ def _discover_results_zip(
             unexpected.append(name)
 
     missing = [role for role in RESULTS_ZIP_ROLES if not by_role[role]]
-    duplicate = [role for role in RESULTS_ZIP_ROLES if len(by_role[role]) > 1]
+    duplicate = [role for role in by_role if len(by_role[role]) > 1]
     if missing or duplicate:
         details = []
         if missing:
@@ -263,12 +272,14 @@ def _discover_results_zip(
     if unexpected:
         raise ValueError(
             "Results ZIP contains unexpected file(s): " + ", ".join(sorted(unexpected)) + ". "
-            "Keep only LGp.csv, LLp.csv, RunEnvelopePeaks.csv.gz, and EnvelopeExportManifest.json in it."
+            "Keep only LGp.csv, LLp.csv, RunEnvelopePeaks.csv.gz, EnvelopeExportManifest.json, "
+            "and optional SustainedSDPF.csv.gz in it."
         )
 
+    included_roles = (*RESULTS_ZIP_ROLES, "sustained_sdpf") if by_role["sustained_sdpf"] else RESULTS_ZIP_ROLES
     selected_members: dict[str, object] = {}
     declared_total = 0
-    for role in RESULTS_ZIP_ROLES:
+    for role in included_roles:
         member, name = by_role[role][0]
         expected_name = RESULTS_ZIP_MEMBER_NAMES[role]
         if name.casefold() != expected_name.casefold():
@@ -291,10 +302,16 @@ def _discover_results_zip(
         )
 
     candidates: dict[str, SourceCandidate] = {}
-    for role in RESULTS_ZIP_ROLES:
+    for role in included_roles:
         member = selected_members[role]
         name = RESULTS_ZIP_MEMBER_NAMES[role]
-        content = _read_bounded_zip_member(archive, member, role)
+        try:
+            content = _read_bounded_zip_member(archive, member, role)
+        except ValueError as exc:
+            if role != "sustained_sdpf" or exc.__cause__ is None:
+                raise
+            # Empty content fails the optional digest without blocking verified core files.
+            content = b""
         candidates[role] = SourceCandidate(
             role,
             name,
@@ -302,7 +319,7 @@ def _discover_results_zip(
             data=content,
             requires_exact_manifest=True,
             max_uncompressed_bytes=(
-                RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES if role == "run_peaks" else None
+                RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES if role in {"run_peaks", "sustained_sdpf"} else None
             ),
         )
 
@@ -350,7 +367,7 @@ def discover_sources(
                     loose_result_roles = [
                         loose_name
                         for loose_name, _, role in loose_files
-                        if role in RESULTS_ZIP_ROLES
+                        if role in RESULTS_ZIP_MEMBER_NAMES
                     ]
                     if loose_result_roles:
                         raise ValueError(
@@ -486,16 +503,37 @@ def _manifest_validation(
             "invalid", "Envelope export manifest has an unsupported structure; no bundle is certified."
         )
     version = document.get("schema_version")
-    if type(version) is not int or version != 1:
+    if type(version) is not int or version not in {1, 2}:
         return ManifestValidationResult(
             "invalid", "Envelope export manifest schema version is unsupported; no bundle is certified."
         )
     files = document.get("files")
-    if not isinstance(files, dict) or not {"lg", "ll"}.issubset(files) or not set(files).issubset(EXPORT_MANIFEST_NAMES):
+    supported_roles = set(EXPORT_MANIFEST_NAMES)
+    if version == 2:
+        supported_roles.add("sustained_sdpf")
+    if not isinstance(files, dict) or not {"lg", "ll"}.issubset(files) or not set(files).issubset(supported_roles):
         return ManifestValidationResult(
             "invalid", "Envelope export manifest must map LG and LL, with optional run_peaks; no bundle is certified."
         )
 
+    sustained = selected.get("sustained_sdpf")
+    sustained_verified = False
+    sustained_message = ""
+    if version == 2 or sustained is not None:
+        entry = files.get("sustained_sdpf")
+        if (version != 2 or not isinstance(entry, dict) or set(entry) != {"name", "sha256"}
+                or entry.get("name") != SUSTAINED_FILENAME
+                or not isinstance(entry.get("sha256"), str) or not _SHA256_PATTERN.fullmatch(entry["sha256"])):
+            sustained_message = "Sustained SDPF is not certified by a valid version 2 manifest entry."
+        elif sustained is None:
+            sustained_message = "The manifest lists SustainedSDPF.csv.gz, but it was not supplied."
+        else:
+            try:
+                sustained_verified = _candidate_sha256(sustained) == entry["sha256"]
+            except OSError:
+                sustained_verified = False
+            if not sustained_verified:
+                sustained_message = "SustainedSDPF.csv.gz does not match the export manifest digest."
     entries: dict[str, dict[str, str]] = {}
     for role in ("lg", "ll", "run_peaks"):
         if role not in files:
@@ -564,6 +602,8 @@ def _manifest_validation(
             "verified",
             "The selected LG/LL and run-peaks bytes match the export manifest.",
             run_peaks_verified=True,
+            sustained_sdpf_verified=sustained_verified,
+            sustained_sdpf_message=sustained_message,
         )
     return ManifestValidationResult(
         "partial",
@@ -572,10 +612,10 @@ def _manifest_validation(
     )
 
 
-def _read_csv(candidate: SourceCandidate) -> pd.DataFrame:
+def _read_csv(candidate: SourceCandidate, **options) -> pd.DataFrame:
     compression = "gzip" if candidate.filename.casefold().endswith(".gz") else "infer"
     if candidate.path is not None:
-        return pd.read_csv(candidate.path, compression=compression)
+        return pd.read_csv(candidate.path, compression=compression, **options)
     if candidate.max_uncompressed_bytes is not None:
         source = BytesIO(candidate.data or b"")
         try:
@@ -586,12 +626,12 @@ def _read_csv(candidate: SourceCandidate) -> pd.DataFrame:
                     candidate.filename,
                 )
                 try:
-                    return pd.read_csv(bounded, compression=None)
+                    return pd.read_csv(bounded, compression=None, **options)
                 finally:
                     bounded.close()
         except (OSError, EOFError, gzip.BadGzipFile) as exc:
             raise ValueError(f"Could not decompress {candidate.filename}: {exc}") from exc
-    return pd.read_csv(BytesIO(candidate.data or b""), compression=compression)
+    return pd.read_csv(BytesIO(candidate.data or b""), compression=compression, **options)
 
 
 def _excel_file(candidate: SourceCandidate) -> pd.ExcelFile:
@@ -827,6 +867,23 @@ def load_project_data(
             "Run peaks were not accepted because the selected sources could not be verified.",
             warning_message="Run peaks could not be verified. Run-level heatmaps are off; see Data & references → Validation.",
         )
+
+    sustained_candidate = selected.get("sustained_sdpf")
+    if manifest_result.sustained_sdpf_message:
+        data.sustained_sdpf_message = manifest_result.sustained_sdpf_message
+    elif sustained_candidate is not None:
+        if not manifest_result.sustained_sdpf_verified or not data.run_peaks_accepted:
+            data.sustained_sdpf_message = "Sustained SDPF needs verified LG/LL, run peaks and sustained results from the same version 2 export."
+        else:
+            try:
+                if len(sustained_candidate.data or b"") > RESULTS_ZIP_MAX_MEMBER_BYTES["sustained_sdpf"]:
+                    raise ValueError("compressed member exceeds its size limit")
+                bounded = replace(sustained_candidate, max_uncompressed_bytes=RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES)
+                data.sustained_sdpf = validate_sustained_sdpf(_read_csv(bounded, dtype=str, keep_default_na=False), data.run_peaks)
+            except (ValueError, OSError, EOFError) as exc:
+                data.sustained_sdpf_message = f"SustainedSDPF.csv.gz is unusable: {exc}"
+    if data.sustained_sdpf_message:
+        data.issues.append(make_issue("Warning", "Sustained SDPF", "sustained_unavailable", data.sustained_sdpf_message))
 
     sa_candidate = selected.get("sa")
     if sa_candidate is not None:

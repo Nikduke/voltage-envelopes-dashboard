@@ -1019,3 +1019,106 @@ def test_mm_workbook_can_be_replaced_after_loading():
         moved = folder / "replaced.xlsx"
         path.replace(moved)
         assert moved.exists() and not path.exists()
+
+
+def _with_sustained_companion(files, rows, *, wrong_digest=False):
+    from sustained_sdpf_import import COLUMNS, SUSTAINED_FILENAME
+
+    files = dict(files)
+    payload = gzip.compress(pd.DataFrame(rows, columns=COLUMNS).to_csv(index=False).encode())
+    files[SUSTAINED_FILENAME] = payload
+    baseline = files.get(EXPORT_MANIFEST_FILENAME) or _manifest_bytes(
+        files["LGp.csv"], files["LLp.csv"], files["RunEnvelopePeaks.csv.gz"],
+    )
+    manifest = json.loads(baseline)
+    manifest["schema_version"] = 2
+    manifest["files"]["sustained_sdpf"] = {
+        "name": SUSTAINED_FILENAME,
+        "sha256": "0" * 64 if wrong_digest else sha256(payload).hexdigest(),
+    }
+    files[EXPORT_MANIFEST_FILENAME] = json.dumps(manifest).encode()
+    return files
+
+
+def _sustained_rows(case, run, mm, peak=70.0 * 2**0.5):
+    return [
+        (case, run, "AG", mm, "LG", "actual", peak, peak / 1.15, 20, 50,
+         "chronological_peak_v1", "A-G", 1.2, 0.023, 110),
+        (case, run, "AG", mm, "LL", "clear", peak, peak / 1.15, 20, 50,
+         "chronological_peak_v1", "", "", "", ""),
+    ]
+
+
+def _sustained_bundle_project(files):
+    candidates = discover_sources([
+        ("Results.zip", _results_zip(files)), ("Input_Data_PSCAD_Python_v11.xlsx", _minimal_mm_workbook()),
+    ])
+    return load_project_data({role: values[0] if values else None for role, values in candidates.items()}, 1)
+
+
+def test_v2_sustained_zip_uses_chronological_flags_and_disagrees_with_ranked_when_appropriate():
+    from ic_heatmaps import screen_sustained_sdpf, screen_run_peak_data
+
+    files = _valid_results_zip_files()
+    keys = pd.read_csv(BytesIO(gzip.decompress(files["RunEnvelopePeaks.csv.gz"])))
+    rows = [row for case, run, mm in keys[["Case", "Run", "MM_ID"]].itertuples(index=False, name=None)
+            for row in _sustained_rows(case, run, mm)]
+    project = _sustained_bundle_project(_with_sustained_companion(files, rows))
+    assert project.run_peaks_accepted and project.sustained_sdpf is not None, project.sustained_sdpf_message
+    selection = (keys["Case"].unique().tolist(), keys["MM_ID"].unique().tolist())
+    ranked = screen_run_peak_data(project.run_peaks, project.mm_blocks, "LL", "SDPF")
+    sustained = screen_sustained_sdpf(project.sustained_sdpf, project.mm_blocks, *selection, "LL")
+    assert ranked.eligible["Actual withstand exceeded"].any()
+    assert len(sustained.eligible) == len(keys)
+    assert not sustained.eligible["Actual withstand exceeded"].any()
+    lg = screen_sustained_sdpf(project.sustained_sdpf, project.mm_blocks, *selection, "LG")
+    assert lg.eligible["Actual withstand exceeded"].all()
+    assert lg.eligible["Episode duration (s)"].eq(0.023).all()
+    with pytest.raises(ValueError, match="Effective limit mismatch: MM_A"):
+        changed = project.mm_blocks.assign(SDPF_LL=71.0)
+        screen_sustained_sdpf(project.sustained_sdpf, changed, *selection, "LL")
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "digest", "missing_measurement", "bad_csv"])
+def test_v2_optional_companion_failure_does_not_reject_verified_core(problem):
+    files = _valid_results_zip_files()
+    peaks = pd.read_csv(BytesIO(gzip.decompress(files["RunEnvelopePeaks.csv.gz"])))
+    keys = peaks[["Case", "Run", "MM_ID"]].itertuples(index=False, name=None)
+    rows = [row for key in keys for row in _sustained_rows(*key)]
+    if problem == "duplicate":
+        rows += rows[:1]
+    if problem == "missing_measurement":
+        rows = rows[1:]
+    files = _with_sustained_companion(files, rows, wrong_digest=problem == "digest")
+    if problem == "bad_csv":
+        files["SustainedSDPF.csv.gz"] = b"not gzip"
+        manifest = json.loads(files[EXPORT_MANIFEST_FILENAME])
+        manifest["files"]["sustained_sdpf"]["sha256"] = sha256(b"not gzip").hexdigest()
+        files[EXPORT_MANIFEST_FILENAME] = json.dumps(manifest).encode()
+    project = _sustained_bundle_project(files)
+    assert project.run_peaks_accepted and project.lg is not None and project.ll is not None
+    assert project.sustained_sdpf is None and project.sustained_sdpf_message
+
+
+def test_v2_sustained_nested_gzip_over_limit_rejects_only_optional_results(monkeypatch):
+    import data_loader
+
+    files = _valid_results_zip_files()
+    peaks_limit = len(gzip.decompress(files["RunEnvelopePeaks.csv.gz"]))
+    rows = _sustained_rows("C1_F01", 1, "MM_A")
+    files = _with_sustained_companion(files, rows)
+    assert len(gzip.decompress(files["SustainedSDPF.csv.gz"])) > peaks_limit
+    monkeypatch.setattr(data_loader, "RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES", peaks_limit)
+    project = _sustained_bundle_project(files)
+    assert project.run_peaks_accepted and project.sustained_sdpf is None
+    assert "decompression limit" in project.sustained_sdpf_message
+
+
+def test_v2_sustained_duplicate_archive_member_keeps_ambiguity_error():
+    files = _with_sustained_companion(_valid_results_zip_files(), _sustained_rows("C1_F01", 1, "MM_A"))
+    archive = _zip({
+        **files,
+        "second/SustainedSDPF.csv.gz": files["SustainedSDPF.csv.gz"],
+    })
+    with pytest.raises(ValueError, match="duplicate SustainedSDPF"):
+        discover_sources([("Results.zip", archive)])

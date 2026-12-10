@@ -303,3 +303,9 @@
 - Removed WLs from source discovery and used only `MM_blocks` for IC. Added upload-set replacement and a clear action.
 - Made the results workbook the single primary export and included the supplied SA source values when available; CSV and chart images are in More downloads.
 - Added traceability across source evidence, modules, tests and browser acceptance checks.
+
+
+### Sustained SDPF companion
+
+- Added a distinct, manifest-verified Sustained SDPF heatmap view based on Analyser outcomes, with effective workbook limit checks and separate unassessed counts.
+- Existing ranked SIWL/SDPF and v1 upload workflows are unchanged.

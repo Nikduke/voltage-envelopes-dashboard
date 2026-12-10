@@ -422,7 +422,8 @@ def _heatmap_cell_hover(
         breached=breached,
     )
     if denominator == 0:
-        return "<br>".join([*identity, "No eligible data"])
+        wording = "No assessed observations" if panel.assessment == "sustained" else "No eligible data"
+        return "<br>".join([*identity, wording])
 
     lines = identity
 
@@ -465,6 +466,11 @@ def _heatmap_cell_hover(
         f"{_heatmap_excess_number(excess)} kV above the {limit_name} "
         f"({_heatmap_hover_number(limit)} kV peak)"
     )
+    if panel.assessment == "sustained":
+        phase = _heatmap_hover_value(cell.get("Sustained phase"))
+        start = cell.get("Episode start (s)")
+        duration = cell.get("Episode duration (s)")
+        lines.append(f"Episode: {phase} · {float(duration) * 1000:.3g} ms from {float(start):.6g} s")
     return "<br>".join(lines)
 
 
@@ -493,7 +499,7 @@ def build_ic_heatmap_figure(
     hover_columns = (
         "X", "Y", "Group X", "Case", "MM_ID", "Run", "Recorded fault type",
         "Envelope voltage (kV peak)", "Withstand reference (kV peak)",
-        "Safety threshold (kV peak)",
+        "Safety threshold (kV peak)", "Sustained phase", "Episode start (s)", "Episode duration (s)",
     )
     for position, (values, eligible_count, actual_exceedances, safety_exceedances) in enumerate(
         zip(
@@ -523,6 +529,8 @@ def build_ic_heatmap_figure(
         top_margin + bottom_margin + row_count * HEATMAP_ROW_HEIGHT,
     )
     title = f"{voltage:g} kV · {withstand} · {measurement} · IC screening"
+    if panel.assessment == "sustained":
+        title = title.replace("IC screening", "Sustained SDPF (Analyser)")
     if panel.split_value is not None:
         title += f" · {panel.split_by} = {panel.split_value}"
     if continuation is not None:

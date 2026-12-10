@@ -115,3 +115,16 @@ In paired limit mode, IC appears only on LL and the selected SA reference curves
 Each analysis tab has one results workbook download with selected data, exceedances, reference comparisons, validation, metadata, supplied SA assignments and curve points. The main views do not offer separate CSV, PNG or SVG downloads, and Plotly's PNG camera button is hidden while zoom and pan remain available. The two-sheet SA template is available under Data & references; the legacy conversion workflow has been removed.
 
 The app does not expose a synthetic SA example download or the normalized source-point table as a separate view.
+
+
+### Ranked versus Sustained SDPF heatmaps
+
+With an accepted version 2 export and matching workbook limits, select
+**Sustained SDPF (Analyser)** under **Assessment** to group chronological Analyser
+findings. **Ranked-envelope screening** remains the default. Sustained is
+available for SDPF only. Its hover shows the governing phase/pair and episode
+start/duration; workbook exports identify the assessment and charts carry a
+distinct title. Exclusions include observations the Analyser did not assess.
+If the companion is unavailable or the selected MM limits differ, read the
+warning and continue with ranked screening. Neither mode alone is a complete
+insulation compliance conclusion.

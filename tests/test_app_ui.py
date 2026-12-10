@@ -1528,3 +1528,44 @@ def test_validation_tables_have_accessible_descriptions():
     table_alts = [table.proto.alt for table in at.get("dataframe")]
     assert any("Blocking validation issues" in alt for alt in table_alts)
     assert all(alt.strip() for alt in table_alts)
+
+
+def test_sustained_heatmap_switches_without_counting_unassessed_or_requalifying_peaks():
+    from test_data_loader import _with_sustained_companion
+
+    files = _heatmap_tooltip_project_files(run_resolved=True, fault_mapping=True)
+    rows = []
+    limits = {"MM_A": 100.0, "MM_B": 200.0, "MM_C": 300.0, "MM_EMPTY": None}
+    peaks = pd.read_csv(BytesIO(gzip.decompress(files["RunEnvelopePeaks.csv.gz"]))).fillna("")
+    for item in peaks.itertuples(index=False):
+        limit = limits[item.MM_ID]
+        case, run = item.Case, item.Run
+        for measurement in ("LG", "LL"):
+            status = "not_assessed" if limit is None or run == 3 else "clear"
+            phase, start, duration, peak = "", "", "", ""
+            if case == "C1_F01" and run == 1 and item.MM_ID == "MM_B":
+                status, phase, start, duration, peak = "actual", "B-C", 1.2, 0.025, 230
+            rows.append((
+                case, run, item.Fault_type, item.MM_ID, measurement, status,
+                limit or "", limit / 1.15 if limit else "", 20, 50,
+                "chronological_peak_v1", phase, start, duration, peak,
+            ))
+    core = _with_sustained_companion(files, rows)
+    at = _run_app_with_uploads([("project.zip", _project_zip(core), "application/zip")], timeout=30)
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    assert not at.exception
+    assert at.session_state["ic_heatmap_assessment"] == "Ranked-envelope screening"
+    assert "Actual limit: 1/9" in _app_heatmap_tooltips(at)[0][0]
+    at.session_state["ic_heatmap_assessment"] = "Sustained SDPF (Analyser)"
+    at.run(timeout=30)
+    assert not at.exception
+    hover = _app_heatmap_tooltips(at)[0][0]
+    assert "Actual limit: 1/6" in hover
+    assert "Episode: B-C" in hover and "25 ms" in hover
+    assert "MM_B" in hover and "MM_A" not in hover
+    assert "No assessed observations" in _app_heatmap_tooltips(at)[0][-1]
+    at.session_state["ic_heatmap_withstand"] = "SIWL"
+    at.run(timeout=30)
+    assert not at.exception
+    assert not any(item.label == "Assessment" for item in at.get("segmented_control"))

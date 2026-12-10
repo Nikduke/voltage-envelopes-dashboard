@@ -51,6 +51,7 @@ from ic_heatmaps import (
     natural_sort_key,
     screen_ic_envelopes,
     screen_run_peak_data,
+    screen_sustained_sdpf,
 )
 from limits import CHANGEOVER_S, SAFETY_FACTOR, ic_values
 from plots import build_envelope_figure, build_ic_heatmap_figure
@@ -289,6 +290,14 @@ def cached_run_peak_screening(
 
 
 @st.cache_data(max_entries=3, show_spinner=False)
+def cached_sustained_screening(
+    _results: pd.DataFrame, _mm_blocks: pd.DataFrame, signature: str,
+    cases: tuple[str, ...], mms: tuple[str, ...], measurement: str,
+):
+    return screen_sustained_sdpf(_results, _mm_blocks, list(cases), list(mms), measurement)
+
+
+@st.cache_data(max_entries=3, show_spinner=False)
 def cached_reference_display_data(
     _project: ProjectData,
     signature: str,
@@ -309,6 +318,7 @@ def cached_reference_display_data(
                 ("mm", "MM_blocks workbook"),
                 ("sa", "SA reference"),
                 ("run_peaks", "Run-resolved envelope peaks"),
+                ("sustained_sdpf", "Sustained SDPF (Analyser)"),
                 ("manifest", "Envelope export manifest"),
             )
         ]
@@ -356,6 +366,10 @@ def _source_status(project: ProjectData, role: str) -> str:
         if project.export_provenance_status == "partial":
             return "LG/LL verified; run peaks unverified"
         return "Not supplied"
+    if role == "sustained_sdpf":
+        if project.sustained_sdpf_message:
+            return "Unavailable - see validation"
+        return "Loaded - manifest verified" if project.sustained_sdpf is not None else "Optional"
     if role == "run_peaks":
         if project.run_peaks_rejected_by_manifest:
             return "Rejected — manifest not verified"
@@ -620,6 +634,7 @@ def _source_panel() -> tuple[ProjectData, str]:
         "mm": "MM_blocks workbook",
         "sa": "SA workbook",
         "run_peaks": "Run envelope peaks CSV.GZ",
+        "sustained_sdpf": "Sustained SDPF CSV.GZ",
     }
     selected = {
         role: _source_selector(role, labels[role], candidates[role])
@@ -1269,7 +1284,32 @@ def _render_ic_heatmaps(
     measurement = _valid_segmented_control(
         "Measurement", ["LG", "LL"], "ic_heatmap_measurement", container=assessment_row[1]
     ) or "LL"
-    if run_resolved:
+    sustained_screening = None
+    if project.sustained_sdpf_message:
+        st.warning(project.sustained_sdpf_message + " Ranked-envelope screening is still available.")
+    elif run_resolved and withstand == "SDPF" and project.sustained_sdpf is not None and cases and mms:
+        try:
+            sustained_screening = cached_sustained_screening(
+                project.sustained_sdpf, project.mm_blocks, signature, tuple(cases), tuple(mms), measurement,
+            )
+        except ValueError as exc:
+            st.warning(f"Sustained SDPF unavailable for this selection. {exc}")
+    ranked_label, sustained_label = "Ranked-envelope screening", "Sustained SDPF (Analyser)"
+    assessment = "ranked"
+    if sustained_screening is not None and (
+        not sustained_screening.eligible.empty or not sustained_screening.excluded.empty
+    ):
+        selected_mode = _valid_segmented_control("Assessment", [ranked_label, sustained_label], "ic_heatmap_assessment")
+        if selected_mode == sustained_label:
+            assessment = "sustained"
+    else:
+        st.session_state.pop("ic_heatmap_assessment", None)
+    if assessment == "sustained":
+        durations = sorted(sustained_screening.eligible["Minimum duration (ms)"].dropna().unique())
+        timing = ", ".join(f"{value:g} ms" for value in durations)
+        assessment_row[2].caption(f"Analyser minimum duration: {timing}" if timing else "No assessed observations")
+        changeover_ms = None
+    elif run_resolved:
         rank_point = "0.004 s (SFO)" if withstand == "SIWL" else "0.020 s (TOV)"
         assessment_row[2].caption(f"Fixed ranked point: {rank_point}")
         changeover_ms = 20.0
@@ -1290,7 +1330,9 @@ def _render_ic_heatmaps(
         st.info("Select at least one case and one MM point to screen the envelopes.")
         return
 
-    if run_resolved:
+    if assessment == "sustained":
+        screening = sustained_screening
+    elif run_resolved:
         with st.spinner("Screening per-run envelope peaks…"):
             screening = cached_run_peak_screening(
                 project.run_peaks,
@@ -1406,7 +1448,7 @@ def _render_ic_heatmaps(
         split_values = []
 
     aggregation_y_axis = "Recorded fault type" if y_axis == "Fault type" else y_axis
-    observation_label = "Eligible run/MM observations" if run_resolved else "Eligible Case × MM envelopes"
+    observation_label = ("Assessed run/MM observations" if assessment == "sustained" else "Eligible run/MM observations") if run_resolved else "Eligible Case × MM envelopes"
     panels = aggregate_ic_heatmaps(
         eligible,
         excluded,
@@ -1420,6 +1462,7 @@ def _render_ic_heatmaps(
         run_axes=("Run", "Recorded fault type") if run_resolved else (),
         observation_label=observation_label,
         run_resolved=run_resolved,
+        assessment=assessment,
     )
     figures = [
         build_ic_heatmap_figure(
@@ -1447,6 +1490,7 @@ def _render_ic_heatmaps(
         missing_case_mm_pairs = int(exclusion_scope.eq("Missing Case × MM pair").sum())
     metadata = {
         "View": "IC Heatmaps",
+        "Assessment": sustained_label if assessment == "sustained" else ranked_label,
         "Voltage (kV)": voltage,
         "Measurement": measurement,
         "Withstand": withstand,
@@ -1463,7 +1507,9 @@ def _render_ic_heatmaps(
             excluded_run_observations if run_resolved else len(excluded)
         ),
         "Interpretation": (
-            f"Each eligible Case/Run/MM record is counted once at the fixed {rank_point} ranked point. "
+            "Chronological SDPF qualification calculated by the Analyser; only assessed records enter the denominator."
+            if assessment == "sustained"
+            else f"Each eligible Case/Run/MM record is counted once at the fixed {rank_point} ranked point. "
             "Percentages use eligible records in each cell; they are not simulation-run probabilities or an insulation compliance conclusion."
             if run_resolved
             else "Each eligible Case × MM representative envelope counts once if any ranked-index sample exceeds its threshold. Run and fault fields identify source ranked samples; percentages are not simulation-run probabilities or an insulation compliance conclusion."
@@ -1478,7 +1524,11 @@ def _render_ic_heatmaps(
     }
     if run_resolved:
         metadata["Missing Case × MM pairs"] = missing_case_mm_pairs
-        metadata["IC peak point"] = rank_point
+        if assessment == "sustained":
+            metadata["Sustained SDPF source"] = project.source_names.get("sustained_sdpf", "")
+            metadata["Minimum durations (ms)"] = timing
+        else:
+            metadata["IC peak point"] = rank_point
         metadata["Run-resolved peaks source"] = project.source_names.get("run_peaks", "")
     else:
         metadata["Changeover (ms)"] = float(changeover_ms)
@@ -1535,7 +1585,7 @@ def _render_ic_heatmaps(
         ),
         "ic_screening_results.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"ic_heatmap_xlsx_{signature[:12]}_{measurement}_{withstand}",
+        key=f"ic_heatmap_xlsx_{signature[:12]}_{measurement}_{withstand}_{assessment}",
         type="primary",
         width="stretch",
     )
@@ -1547,13 +1597,14 @@ def _render_ic_heatmaps(
             measurement=measurement,
             withstand=withstand,
             provenance_note=(
+                f"Assessment: {sustained_label if assessment == 'sustained' else ranked_label}\n"
                 f"{provenance_label}. {provenance_details}\n"
                 f"Run-peaks check: {project.peak_match_result.message if project.peak_match_result else 'Not checked'}"
             ),
         ),
         "ic_screening_heatmaps.zip",
         "application/zip",
-        key=f"ic_heatmap_zip_{signature[:12]}_{measurement}_{withstand}",
+        key=f"ic_heatmap_zip_{signature[:12]}_{measurement}_{withstand}_{assessment}",
         disabled=not panels,
         width="stretch",
     )
@@ -1575,7 +1626,9 @@ def _render_ic_heatmaps(
                 hide_index=True,
                 width="stretch",
                 alt=(
-                    "Case, run and MM observations excluded because the selected ranked peak or its IC limit is unavailable."
+                    "Case, run and MM observations not assessed by the Analyser."
+                    if assessment == "sustained"
+                    else "Case, run and MM observations excluded because the selected ranked peak or its IC limit is unavailable."
                     if run_resolved
                     else "Case and MM combinations excluded from IC screening because samples or valid limits are unavailable."
                 ),

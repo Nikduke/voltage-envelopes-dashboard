@@ -82,6 +82,7 @@ class ICHeatmapPanel:
     cells: pd.DataFrame
     observation_label: str = "Eligible Case × MM envelopes"
     run_resolved: bool = False
+    assessment: str = "ranked"
 
     @property
     def shows_cell_percentages(self) -> bool:
@@ -473,6 +474,71 @@ def screen_run_peak_data(
     )
 
 
+SUSTAINED_DETAIL_COLUMNS = [
+    "Sustained phase", "Episode start (s)", "Episode duration (s)", "Minimum duration (ms)", "Frequency (Hz)",
+]
+
+
+def screen_sustained_sdpf(
+    results: pd.DataFrame, mm_blocks: pd.DataFrame, cases: list[str], mms: list[str], measurement: str,
+) -> ICEnvelopeScreening:
+    """Adapt verified Analyser outcomes to the existing run/MM heatmap aggregator."""
+    frame = results.loc[
+        results["Measurement"].eq(measurement) & results["Case"].isin(cases) & results["MM_ID"].isin(mms)
+    ]
+    limits = ic_screening_limits(mm_blocks, measurement, "SDPF", SAFETY_FACTOR)
+    lookup = {str(row["MM_ID"]): row for row in limits.to_dict("records")}
+    eligible, excluded = [], []
+    mismatches = {}
+    faults = _ordered_unique(frame["Fault_type"].map(_fault_label))
+    for row in frame.to_dict("records"):
+        mm = str(row["MM_ID"])
+        fault = _fault_label(row["Fault_type"])
+        limit = lookup.get(mm)
+        identity = {
+            "Measurement": measurement, "Withstand type": "SDPF", "Case": row["Case"],
+            "MM_ID": mm, "Run": int(row["Run"]), "Recorded fault type": fault, "Fault types seen": (fault,),
+            "Un": limit.get("Un", np.nan) if limit else np.nan,
+        }
+        if row["Status"] == "not_assessed":
+            excluded.append({
+                **identity, "Exclusion scope": "Run/MM observation", "Assessed samples": 0,
+                "Exclusion reason": "Not assessed by the Analyser",
+            })
+            continue
+        expected = (limit["Withstand_kV_peak"], limit["Safety_threshold_kV_peak"]) if not _limit_issue(limit) else None
+        exported = (row["SDPF_kV_peak"], row["Safety_kV_peak"])
+        if expected is None or not np.allclose(expected, exported, rtol=1e-9, atol=1e-9):
+            workbook = "workbook limit unavailable" if expected is None else f"workbook {expected[0]:g}/{expected[1]:g}"
+            mismatches[mm] = f"{mm} ({measurement}: Analyser {exported[0]:g}/{exported[1]:g}; {workbook}, kV peak)"
+            continue
+        actual = row["Status"] == "actual"
+        safety = actual or row["Status"] == "margin"
+        voltage = row["Episode_peak_kV"]
+        eligible.append({
+            **identity, "Assessed samples": 1, "Actual withstand exceeded": actual,
+            "Safety threshold exceeded": safety, "Actual fault types": (fault,) if actual else (),
+            "Safety fault types": (fault,) if safety else (),
+            "Actual exceedance runs": (identity["Run"],) if actual else (),
+            "Safety exceedance runs": (identity["Run"],) if safety else (),
+            "Maximum voltage / withstand (%)": voltage / exported[0] * 100.0,
+            "Envelope voltage (kV peak)": voltage,
+            "Withstand reference (kV peak)": exported[0], "Safety threshold (kV peak)": exported[1],
+            "Envelope index (s)": np.nan, "Sustained phase": row["Phase"],
+            "Episode start (s)": row["Episode_start_s"], "Episode duration (s)": row["Episode_duration_s"],
+            "Minimum duration (ms)": row["Minimum_duration_ms"], "Frequency (Hz)": row["Frequency_Hz"],
+        })
+    if mismatches:
+        raise ValueError("Effective limit mismatch: " + "; ".join(mismatches.values()))
+    return ICEnvelopeScreening(
+        eligible=pd.DataFrame(eligible, columns=[*SCREENING_COLUMNS, *SUSTAINED_DETAIL_COLUMNS]),
+        fault_details=pd.DataFrame(columns=FAULT_DETAIL_COLUMNS),
+        excluded=pd.DataFrame(excluded, columns=EXCLUSION_COLUMNS),
+        fault_types=faults,
+        has_fault_metadata=any(value != UNCLASSIFIED_FAULT for value in faults),
+    )
+
+
 def add_missing_envelope_exclusions(
     eligible: pd.DataFrame,
     excluded: pd.DataFrame,
@@ -567,6 +633,13 @@ def _maximum_details(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
     ]
     if frame.empty or "Maximum voltage / withstand (%)" not in frame:
         return pd.DataFrame(columns=detail_columns)
+    if "Sustained phase" in frame:
+        detail_columns.extend(SUSTAINED_DETAIL_COLUMNS)
+        qualified = frame.loc[frame["Actual withstand exceeded"] | frame["Safety threshold exceeded"]]
+        return qualified.sort_values(
+            ["Actual withstand exceeded", "Maximum voltage / withstand (%)"],
+            ascending=False, kind="stable",
+        ).loc[:, detail_columns].drop_duplicates(keys)
     positions = frame.groupby(keys, sort=False)["Maximum voltage / withstand (%)"].idxmax()
     return frame.loc[positions, detail_columns].drop_duplicates(keys)
 
@@ -585,6 +658,7 @@ def aggregate_ic_heatmaps(
     run_axes: tuple[str, ...] = (),
     observation_label: str = "Eligible Case × MM envelopes",
     run_resolved: bool = False,
+    assessment: str = "ranked",
 ) -> list[ICHeatmapPanel]:
     """Pool eligible observations into heatmap panels."""
     eligible_scope = eligible.copy()
@@ -885,6 +959,7 @@ def aggregate_ic_heatmaps(
                 cells=grid,
                 observation_label=observation_label,
                 run_resolved=run_resolved,
+                assessment=assessment,
             )
         )
 
