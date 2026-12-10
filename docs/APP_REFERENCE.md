@@ -119,10 +119,11 @@ The app does not expose a synthetic SA example download or the normalized source
 
 ### Ranked versus Sustained SDPF heatmaps
 
-With an accepted version 2 export and matching workbook limits, select
-**Sustained SDPF (Analyser)** under **Assessment** to group chronological Analyser
-findings. **Ranked-envelope screening** remains the default. Sustained is
-available for SDPF only. Its hover shows the governing phase/pair and episode
+With an accepted version 2 export and matching workbook limits,
+**Sustained SDPF (Analyser)** is selected by default when both assessment modes
+are available. **Assessment** sits beside **Withstand** and **Measurement**.
+Use **Ranked-envelope screening** to switch modes; the choice stays in effect
+while both are available. Sustained is available for SDPF only. Its hover shows the governing phase/pair and episode
 start/duration; workbook exports identify the assessment and charts carry a
 distinct title. Exclusions include observations the Analyser did not assess.
 If the companion is unavailable or the selected MM limits differ, read the

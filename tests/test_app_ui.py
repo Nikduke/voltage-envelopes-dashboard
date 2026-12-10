@@ -1555,17 +1555,30 @@ def test_sustained_heatmap_switches_without_counting_unassessed_or_requalifying_
     at.session_state["primary_tabs"] = "IC Heatmaps"
     at.run(timeout=30)
     assert not at.exception
-    assert at.session_state["ic_heatmap_assessment"] == "Ranked-envelope screening"
-    assert "Actual limit: 1/9" in _app_heatmap_tooltips(at)[0][0]
-    at.session_state["ic_heatmap_assessment"] = "Sustained SDPF (Analyser)"
-    at.run(timeout=30)
-    assert not at.exception
+    assert at.session_state["ic_heatmap_assessment"] == "Sustained SDPF (Analyser)"
+    assert any(
+        [control.label for control in block.get("segmented_control")]
+        == ["Withstand", "Measurement", "Assessment"]
+        for block in _descendants(at.main)
+        if type(block).__name__ == "Block" and getattr(block, "type", None) == "flex_container"
+    )
     hover = _app_heatmap_tooltips(at)[0][0]
     assert "Actual limit: 1/6" in hover
     assert "Episode: B-C" in hover and "25 ms" in hover
     assert "MM_B" in hover and "MM_A" not in hover
     assert "No assessed observations" in _app_heatmap_tooltips(at)[0][-1]
+    at.session_state["ic_heatmap_assessment"] = "Ranked-envelope screening"
+    at.run(timeout=30)
+    assert not at.exception
+    assert at.session_state["ic_heatmap_assessment"] == "Ranked-envelope screening"
+    assert "Actual limit: 1/9" in _app_heatmap_tooltips(at)[0][0]
+    at.run(timeout=30)
+    assert at.session_state["ic_heatmap_assessment"] == "Ranked-envelope screening"
     at.session_state["ic_heatmap_withstand"] = "SIWL"
     at.run(timeout=30)
     assert not at.exception
     assert not any(item.label == "Assessment" for item in at.get("segmented_control"))
+    at.session_state["ic_heatmap_withstand"] = "SDPF"
+    at.run(timeout=30)
+    assert not at.exception
+    assert at.session_state["ic_heatmap_assessment"] == "Sustained SDPF (Analyser)"

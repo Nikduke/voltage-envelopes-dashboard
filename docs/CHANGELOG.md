@@ -1,5 +1,9 @@
 # Changelog and deferred work
 
+## 2026-12-10 - compact IC Heatmap assessment controls
+
+- Place Assessment beside Withstand and Measurement, and default to Sustained SDPF when both methods are available. Preserve an explicit ranked choice while available, and keep ranked-only inputs and SIWL unchanged.
+
 ## 2026-12-08 - accept the strict Dashboard Results ZIP
 
 - Add a third input route: one results-only ZIP plus one loose supported PSCAD input workbook and optional SA workbook, accepted in either upload order. Keep loose legacy and complete-project-ZIP behavior, including the existing numerical peak fallback.

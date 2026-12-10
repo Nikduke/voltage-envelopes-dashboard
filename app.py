@@ -1276,7 +1276,7 @@ def _render_ic_heatmaps(
     run_resolved = project.run_peaks_accepted and project.run_peaks is not None and not project.run_peaks.empty
     provenance_label, provenance_details = _export_provenance_summary(project)
 
-    assessment_row = st.columns([1, 1, 1.1], gap="small", vertical_alignment="bottom")
+    assessment_row = st.columns([1, 1, 2], gap="small")
     withstand = _valid_segmented_control(
         "Withstand", ["SDPF", "SIWL"], "ic_heatmap_withstand", container=assessment_row[0]
     ) or "SDPF"
@@ -1299,7 +1299,11 @@ def _render_ic_heatmaps(
     if sustained_screening is not None and (
         not sustained_screening.eligible.empty or not sustained_screening.excluded.empty
     ):
-        selected_mode = _valid_segmented_control("Assessment", [ranked_label, sustained_label], "ic_heatmap_assessment")
+        st.session_state.setdefault("ic_heatmap_assessment", sustained_label)
+        selected_mode = _valid_segmented_control(
+            "Assessment", [ranked_label, sustained_label], "ic_heatmap_assessment",
+            container=assessment_row[2],
+        )
         if selected_mode == sustained_label:
             assessment = "sustained"
     else:
