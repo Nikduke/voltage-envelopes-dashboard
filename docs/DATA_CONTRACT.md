@@ -43,7 +43,7 @@ The optional exact filename `RunEnvelopePeaks.csv.gz` is a gzipped CSV with one 
 
 `Case, Run, Fault_type, MM_ID, LG_SFO_kV_peak, LG_TOV_kV_peak, LL_SFO_kV_peak, LL_TOV_kV_peak`.
 
-It supplies two fixed ranked points per measurement: SFO at index 0.004 s and TOV at 0.020 s. SIWL screening uses SFO; SDPF screening uses TOV, including the 0.020 s boundary. The app does not reinterpret these index values as elapsed exposure time or offer a changeover control in this mode. An accepted run-peaks file replaces the merged source for IC Heatmaps only. Summary and All envelopes always continue to use LGp/LLp.
+The legacy columns supply ranks of 0.004 s for SFO and 0.020 s for TOV. Version 3 adds the [saved rank fields](#version-3-ranked-points). SIWL screening uses SFO and SDPF screening uses TOV. Neither rank is an elapsed exposure time. An accepted run-peaks file replaces the merged source for IC Heatmaps only. Summary and All envelopes always continue to use LGp/LLp.
 
 Before enabling run-resolved heatmaps, the app either verifies an exact schema-v1 export manifest for the selected LG/LL/gzip bytes, or—when the manifest is absent or its valid LG/LL entries match but do not certify the selected gzip—checks the parsed representative points. The numeric check covers every finite LG/LL `Max_all` row at exactly 0.004 s and 0.020 s. It joins by `Case`, that row's `Run`, and `MM_name_all` to `MM_ID`, then compares the four corresponding SFO/TOV peak columns after NumPy one-decimal rounding, with only 1e-9 kV floating-point tolerance. All four measurement/rank groups and every eligible representative point must match. Fault labels are not part of the join. Missing/ambiguous identities, absent comparison keys, empty groups, unusable files or non-finite companion values do not count as matches.
 
@@ -123,7 +123,15 @@ The user-facing Streamlit upload limit is also constrained by `.streamlit/config
 Requirement IDs, source evidence, implementing modules and regression/browser checks are mapped in [TRACEABILITY.md](TRACEABILITY.md).
 
 
-### Optional Sustained SDPF results (manifest version 2)
+### Version 3 ranked points
+
+Version 3 Results ZIPs add `ranked_times` to the manifest. The five numeric fields, in seconds, are `step_s` (0.002), `sfo_requested_s`, `sfo_actual_s`, `tov_requested_s` and `tov_actual_s`. The actual point must be the nearest sample on the 2 ms grid (the earlier sample at a tie). The run-peaks member adds `SFO_time_s`, `TOV_time_s`, `SFO_requested_s` and `TOV_requested_s`, matching the manifest on every row. All core member digests are required. A new run-peaks file without its verified version 3 manifest is not read as default legacy data. Upload the original Results ZIP to restore provenance.
+
+Run-level screening and workbook labels use the saved actual SFO and TOV ranks. If the requested rank differs, both are shown. If the optional `SustainedSDPF.csv.gz` is present, its declared minimum duration must match the requested TOV time in milliseconds, not the snapped point. If it disagrees, only the verified ranked screening remains available. Older version 1/2 packages and legacy loose peaks retain the 4/20 ms ranks. A version 2 companion may record a different sustained duration.
+
+The separate 20 ms plotting/legacy representative-screening changeover and the SA references are unaffected. An older receiver rejects version 3 even at default ranks; verify the receiving app before using new exports.
+
+### Optional Sustained SDPF results (manifest versions 2 and 3)
 
 A results-only ZIP may include the additional, already-gzipped member
 `SustainedSDPF.csv.gz`. Version 2 retains the v1 core entries and adds

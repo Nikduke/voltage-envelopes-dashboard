@@ -965,7 +965,7 @@ def test_run_peak_upload_enables_run_and_fault_axes_and_uses_fixed_rank_point():
 
     assert not at.exception
     assert not any(item.label == "Changeover (ms)" for item in at.number_input)
-    assert any("Fixed ranked point: 0.020 s (TOV)" in item.value for item in at.caption)
+    assert any("Ranked point: 20 ms (TOV)" in item.value for item in at.caption)
     y_axis = next(item for item in at.get("selectbox") if item.key == "ic_heatmap_y_axis")
     assert {"Run", "Fault type", "MM element", "None"}.issubset(set(y_axis.options))
 

@@ -1,5 +1,11 @@
 # Changelog and deferred work
 
+## 2026-12-12 - retain ranked times from Analyser Results ZIPs
+
+- Verify the [version 3 ranked-time contract](DATA_CONTRACT.md#version-3-ranked-points) and use the exported points in ranked heatmaps and workbook metadata. Legacy ZIP and loose inputs retain 4/20 ms.
+- Report the chronological sustained duration separately. Reject ranked metadata disagreements and do not treat malformed new files as legacy exports.
+- Checked native ordinary and PNI ZIPs for both 4/20 and 2/30 ms, including LG and LL screening. No hosted deployment.
+
 ## 2026-12-12 - sustained assessment consistency checks
 
 - If the same Case/Run has conflicting fault labels, show the conflict and retain the verified ranked results without the inconsistent sustained data.

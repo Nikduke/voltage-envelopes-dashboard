@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
+import numpy as np
 import pandas as pd
 
 from sa_data import SAData, load_sa_workbook, validate_sa_compatibility
@@ -22,6 +23,9 @@ from validation import (
     RUN_PEAK_COLUMNS,
     RUN_PEAK_VALUE_COLUMNS,
     PeakMatchResult,
+    RankedTimes,
+    RANK_TIME_COLUMNS,
+    RANK_TIME_TOLERANCE_S,
     compare_representative_peak_points,
     validate_run_peaks,
 )
@@ -105,6 +109,7 @@ class ProjectData:
     peak_match_result: PeakMatchResult | None = None
     sustained_sdpf: pd.DataFrame | None = None
     sustained_sdpf_message: str = ""
+    ranked_times: RankedTimes = field(default_factory=RankedTimes)
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,7 @@ class ManifestValidationResult:
     may_compare_run_peaks: bool = False
     sustained_sdpf_verified: bool = False
     sustained_sdpf_message: str = ""
+    ranked_times: RankedTimes | None = None
 
 
 class _BoundedReader:
@@ -498,20 +504,28 @@ def _manifest_validation(
             "invalid", f"Envelope export manifest is malformed; no bundle is certified ({exc})."
         )
 
-    if not isinstance(document, dict) or set(document) != {"schema_version", "files"}:
-        return ManifestValidationResult(
-            "invalid", "Envelope export manifest has an unsupported structure; no bundle is certified."
-        )
+    if not isinstance(document, dict):
+        return ManifestValidationResult("invalid", "Envelope export manifest must be a JSON object.")
     version = document.get("schema_version")
-    if type(version) is not int or version not in {1, 2}:
+    if type(version) is not int or version not in {1, 2, 3}:
         return ManifestValidationResult(
             "invalid", "Envelope export manifest schema version is unsupported; no bundle is certified."
         )
+    expected_keys = {"schema_version", "files", "ranked_times"} if version == 3 else {"schema_version", "files"}
+    if document.keys() != expected_keys:
+        return ManifestValidationResult(
+            "invalid", "Results manifest has unexpected fields or is missing required ranked_times."
+        )
+    try:
+        ranked_times = RankedTimes.read(document["ranked_times"]) if version == 3 else None
+    except ValueError as exc:
+        return ManifestValidationResult("invalid", f"Results manifest has invalid ranked_times: {exc}.")
     files = document.get("files")
     supported_roles = set(EXPORT_MANIFEST_NAMES)
-    if version == 2:
+    if version >= 2:
         supported_roles.add("sustained_sdpf")
-    if not isinstance(files, dict) or not {"lg", "ll"}.issubset(files) or not set(files).issubset(supported_roles):
+    required_roles = set(EXPORT_MANIFEST_NAMES) if version == 3 else {"lg", "ll"}
+    if not isinstance(files, dict) or not required_roles.issubset(files) or not set(files).issubset(supported_roles):
         return ManifestValidationResult(
             "invalid", "Envelope export manifest must map LG and LL, with optional run_peaks; no bundle is certified."
         )
@@ -519,12 +533,12 @@ def _manifest_validation(
     sustained = selected.get("sustained_sdpf")
     sustained_verified = False
     sustained_message = ""
-    if version == 2 or sustained is not None:
+    if version == 2 or sustained is not None or "sustained_sdpf" in files:
         entry = files.get("sustained_sdpf")
-        if (version != 2 or not isinstance(entry, dict) or set(entry) != {"name", "sha256"}
+        if (version < 2 or not isinstance(entry, dict) or set(entry) != {"name", "sha256"}
                 or entry.get("name") != SUSTAINED_FILENAME
                 or not isinstance(entry.get("sha256"), str) or not _SHA256_PATTERN.fullmatch(entry["sha256"])):
-            sustained_message = "Sustained SDPF is not certified by a valid version 2 manifest entry."
+            sustained_message = "Sustained SDPF is not certified by a valid version 2 or 3 manifest entry."
         elif sustained is None:
             sustained_message = "The manifest lists SustainedSDPF.csv.gz, but it was not supplied."
         else:
@@ -597,6 +611,8 @@ def _manifest_validation(
             f"LG/LL bytes match the manifest, but the selected run-peaks file could not be hashed ({exc}).",
             may_compare_run_peaks=True,
         )
+    if ranked_times is not None and peaks_digest != entries["run_peaks"]["sha256"]:
+        return ManifestValidationResult("invalid", "Version 3 run peaks do not match the manifest digest.")
     if peaks_digest == entries["run_peaks"]["sha256"]:
         return ManifestValidationResult(
             "verified",
@@ -604,6 +620,7 @@ def _manifest_validation(
             run_peaks_verified=True,
             sustained_sdpf_verified=sustained_verified,
             sustained_sdpf_message=sustained_message,
+            ranked_times=ranked_times,
         )
     return ManifestValidationResult(
         "partial",
@@ -699,7 +716,7 @@ def load_project_data(
             message = (
                 "The Results ZIP was not accepted because its four result members and exact export manifest "
                 "are not all selected and verified. Re-upload the original ZIP; run-level heatmaps and "
-                "representative results from this bundle are blocked."
+                f"representative results from this bundle are blocked. {manifest_result.message}"
             )
             data.export_provenance_status = "invalid"
             data.export_provenance_message = message
@@ -771,6 +788,21 @@ def load_project_data(
                         f"{duplicate_rows:,} exact duplicate rows were removed; retained values are unchanged.",
                     )
                 )
+            if manifest_result.ranked_times is not None:
+                ranks = manifest_result.ranked_times
+                ranks.verify_peak_rows(frame)
+                for source, prefix in ((data.lg, "LG"), (data.ll, "LL")):
+                    if source is None or "Time (s)" not in source:
+                        raise ValueError(f"{prefix} envelope has no ranked axis")
+                    for mode, rank in (("SFO", ranks.sfo_actual_s), ("TOV", ranks.tov_actual_s)):
+                        column = f"{prefix}_{mode}_kV_peak"
+                        if column in frame and frame[column].notna().any() and not np.isclose(
+                            source["Time (s)"].to_numpy(dtype=float), rank,
+                            rtol=0, atol=RANK_TIME_TOLERANCE_S,
+                        ).any():
+                            raise ValueError(f"{prefix} envelope has no sample at its declared {mode} rank ({rank:g} s)")
+            elif set(RANK_TIME_COLUMNS).intersection(frame.columns):
+                raise ValueError("Ranked-time peak files require their verified version 3 manifest. Upload the original Results ZIP.")
             peak_issues = validate_run_peaks(frame, "Run envelope peaks")
             data.issues.extend(peak_issues)
             if not any(bool(issue.get("Blocking")) for issue in peak_issues):
@@ -843,6 +875,8 @@ def load_project_data(
         )
     elif manifest_result.run_peaks_verified:
         data.run_peaks_accepted = True
+        if manifest_result.ranked_times is not None:
+            data.ranked_times = manifest_result.ranked_times
         data.peak_match_result = PeakMatchResult(
             "manifest_verified",
             "Export manifest verified: selected LG/LL and run-peaks bytes match; run-level heatmaps are enabled.",
@@ -873,13 +907,21 @@ def load_project_data(
         data.sustained_sdpf_message = manifest_result.sustained_sdpf_message
     elif sustained_candidate is not None:
         if not manifest_result.sustained_sdpf_verified or not data.run_peaks_accepted:
-            data.sustained_sdpf_message = "Sustained SDPF needs verified LG/LL, run peaks and sustained results from the same version 2 export."
+            data.sustained_sdpf_message = "Sustained SDPF needs verified LG/LL, run peaks and sustained results from the same version 2 or 3 export."
         else:
             try:
                 if len(sustained_candidate.data or b"") > RESULTS_ZIP_MAX_MEMBER_BYTES["sustained_sdpf"]:
                     raise ValueError("compressed member exceeds its size limit")
                 bounded = replace(sustained_candidate, max_uncompressed_bytes=RESULTS_ZIP_MAX_PEAKS_EXPANDED_BYTES)
-                data.sustained_sdpf = validate_sustained_sdpf(_read_csv(bounded, dtype=str, keep_default_na=False), data.run_peaks)
+                sustained_rows = validate_sustained_sdpf(
+                    _read_csv(bounded, dtype=str, keep_default_na=False), data.run_peaks
+                )
+                if manifest_result.ranked_times is not None:
+                    durations = sustained_rows["Minimum_duration_ms"].dropna().to_numpy(dtype=float)
+                    requested_ms = 1000 * data.ranked_times.tov_requested_s
+                    if not np.isclose(durations, requested_ms, rtol=0, atol=1e-9).all():
+                        raise ValueError(f"minimum sustained duration does not match the requested TOV rank ({requested_ms:g} ms)")
+                data.sustained_sdpf = sustained_rows
             except (ValueError, OSError, EOFError) as exc:
                 data.sustained_sdpf_message = f"SustainedSDPF.csv.gz is unusable: {exc}"
     if data.sustained_sdpf_message:

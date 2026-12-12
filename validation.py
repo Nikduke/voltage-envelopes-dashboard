@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_DOWN
+from math import isclose
 
 import numpy as np
 import pandas as pd
@@ -47,6 +49,56 @@ RUN_PEAK_COLUMNS = (
 RUN_PEAK_VALUE_COLUMNS = RUN_PEAK_COLUMNS[4:]
 RUN_PEAK_RANK_TOLERANCE_KV = 1e-9
 RUN_PEAK_EXPORT_DECIMALS = 1
+RANK_TIME_COLUMNS = ("SFO_time_s", "TOV_time_s", "SFO_requested_s", "TOV_requested_s")
+RANK_TIME_TOLERANCE_S = 1e-12
+
+
+@dataclass(frozen=True)
+class RankedTimes:
+    """Requested points and actual samples on the exported representative grid."""
+
+    step_s: float = 0.002
+    sfo_requested_s: float = 0.004
+    sfo_actual_s: float = 0.004
+    tov_requested_s: float = 0.020
+    tov_actual_s: float = 0.020
+
+    @classmethod
+    def read(cls, payload: object) -> RankedTimes:
+        fields = {"step_s", "sfo_requested_s", "sfo_actual_s", "tov_requested_s", "tov_actual_s"}
+        if not isinstance(payload, dict) or payload.keys() != fields:
+            raise ValueError("ranked_times must state the grid step and both requested and actual points")
+        if not all(type(value) in (int, float) and 0 <= value <= 10 for value in payload.values()):
+            raise ValueError("ranked_times must contain finite numeric seconds between 0 and 10")
+        times = cls(**payload)
+        if not isclose(times.step_s, cls.step_s, rel_tol=0, abs_tol=RANK_TIME_TOLERANCE_S):
+            raise ValueError("ranked_times grid step must be 0.002 s")
+        if times.tov_requested_s <= 0:
+            raise ValueError("requested TOV rank must be greater than zero")
+        step = Decimal("0.002")
+        for label, requested, actual in [
+            ("SFO", times.sfo_requested_s, times.sfo_actual_s),
+            ("TOV", times.tov_requested_s, times.tov_actual_s),
+        ]:
+            nearest = (Decimal(str(requested)) / step).to_integral_value(rounding=ROUND_HALF_DOWN) * step
+            if not isclose(actual, float(nearest), rel_tol=0, abs_tol=RANK_TIME_TOLERANCE_S):
+                raise ValueError(f"{label} actual rank must be the nearest 2 ms grid point (earlier at a tie)")
+        return times
+
+    def verify_peak_rows(self, frame: pd.DataFrame) -> None:
+        if frame.empty or not set(RANK_TIME_COLUMNS).issubset(frame.columns):
+            raise ValueError("all four ranked-time columns are required in RunEnvelopePeaks.csv.gz")
+        values = (self.sfo_actual_s, self.tov_actual_s, self.sfo_requested_s, self.tov_requested_s)
+        for column, expected in zip(RANK_TIME_COLUMNS, values):
+            actual = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            if not np.isclose(actual, expected, rtol=0, atol=RANK_TIME_TOLERANCE_S).all():
+                raise ValueError(f"{column} disagrees with the Results ZIP ranked_times metadata")
+
+    def point(self, is_sfo: bool) -> tuple[str, float, float]:
+        return ("SFO", self.sfo_requested_s, self.sfo_actual_s) if is_sfo else (
+            "TOV", self.tov_requested_s, self.tov_actual_s
+        )
+
 
 
 @dataclass(frozen=True)
@@ -385,7 +437,7 @@ def validate_run_peaks(frame: pd.DataFrame, name: str) -> list[dict[str, object]
     if frame.empty:
         return [make_issue("Error", name, "empty_file", "The CSV contains no rows.", blocking=True)]
 
-    extras = [column for column in frame.columns if column not in RUN_PEAK_COLUMNS]
+    extras = [column for column in frame.columns if column not in (*RUN_PEAK_COLUMNS, *RANK_TIME_COLUMNS)]
     if extras:
         issues.append(
             make_issue(

@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from limits import IC_LIMIT_TOLERANCE_KV, SAFETY_FACTOR, ic_screening_limits
+from validation import RankedTimes
 
 
 UNCLASSIFIED_FAULT = "Unclassified"
@@ -16,8 +17,8 @@ MISSING_CASE_PART = "(missing)"
 _ALL_SELECTED = "__all_selected__"
 _NO_GROUP = "__no_group__"
 _NO_SPLIT = "__no_split__"
-SFO_RANK_INDEX_SECONDS = 0.004
-TOV_RANK_INDEX_SECONDS = 0.020
+SFO_RANK_INDEX_SECONDS = RankedTimes.sfo_actual_s
+TOV_RANK_INDEX_SECONDS = RankedTimes.tov_actual_s
 HEATMAP_VALUE_NO_DATA = -1.0
 HEATMAP_VALUE_NO_EXCEEDANCE = 0.0
 HEATMAP_VALUE_SAFETY_BASE = 100.0
@@ -352,8 +353,10 @@ def screen_run_peak_data(
     measurement: str,
     withstand: str,
     safety_factor: float = SAFETY_FACTOR,
+    *,
+    ranked_times: RankedTimes = RankedTimes(),
 ) -> ICEnvelopeScreening:
-    """Screen one fixed SFO or TOV point for each Case × Run × MM record."""
+    """Screen the exported SFO or TOV point for each Case × Run × MM record."""
     if measurement not in {"LG", "LL"}:
         raise ValueError("measurement must be 'LG' or 'LL'")
     if withstand not in {"SDPF", "SIWL"}:
@@ -361,7 +364,7 @@ def screen_run_peak_data(
 
     point_name = "SFO" if withstand == "SIWL" else "TOV"
     metric = f"{measurement}_{point_name}_kV_peak"
-    rank_index = SFO_RANK_INDEX_SECONDS if point_name == "SFO" else TOV_RANK_INDEX_SECONDS
+    _, _, rank_index = ranked_times.point(withstand == "SIWL")
     limits = ic_screening_limits(mm_blocks, measurement, withstand, safety_factor)
     limit_lookup = {str(row["MM_ID"]): row for row in limits.to_dict("records")}
     frame = run_peaks.copy()

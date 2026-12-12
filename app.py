@@ -57,7 +57,7 @@ from limits import CHANGEOVER_S, SAFETY_FACTOR, ic_values
 from plots import build_envelope_figure, build_ic_heatmap_figure
 from sa_data import create_blank_template
 from selection_state import selection_after_click
-from validation import validation_frame
+from validation import RankedTimes, validation_frame
 
 
 APP_ROOT = Path(__file__).resolve().parent
@@ -278,14 +278,16 @@ def cached_run_peak_screening(
     measurement: str,
     withstand: str,
     safety_factor: float,
+    ranked_times: RankedTimes = RankedTimes(),
 ):
-    """Screen fixed per-run SFO/TOV peaks once per uploaded source set."""
+    """Screen the verified per-run SFO/TOV points for this source set."""
     return screen_run_peak_data(
         _run_peaks,
         _mm_blocks,
         measurement,
         withstand,
         safety_factor,
+        ranked_times=ranked_times,
     )
 
 
@@ -1308,15 +1310,21 @@ def _render_ic_heatmaps(
             assessment = "sustained"
     else:
         st.session_state.pop("ic_heatmap_assessment", None)
+    timing_note = ""
     if assessment == "sustained":
         durations = sorted(sustained_screening.eligible["Minimum duration (ms)"].dropna().unique())
         timing = ", ".join(f"{value:g} ms" for value in durations)
-        assessment_row[2].caption(f"Analyser minimum duration: {timing}" if timing else "No assessed observations")
+        timing_note = f"Analyser minimum duration: {timing}" if timing else "No assessed observations"
+        assessment_row[2].caption(timing_note)
         changeover_ms = None
     elif run_resolved:
-        rank_point = "0.004 s (SFO)" if withstand == "SIWL" else "0.020 s (TOV)"
-        assessment_row[2].caption(f"Fixed ranked point: {rank_point}")
-        changeover_ms = 20.0
+        rank_name, requested_s, actual_s = project.ranked_times.point(withstand == "SIWL")
+        rank_point = f"{actual_s * 1000:g} ms ({rank_name})"
+        if abs(requested_s - actual_s) > 1e-12:
+            rank_point += f"; requested {requested_s * 1000:g} ms"
+        timing_note = f"Ranked point: {rank_point}"
+        assessment_row[2].caption(timing_note)
+        changeover_ms = None
     else:
         changeover_ms = assessment_row[2].number_input(
             "Changeover (ms)",
@@ -1345,6 +1353,7 @@ def _render_ic_heatmaps(
                 measurement,
                 withstand,
                 SAFETY_FACTOR,
+                project.ranked_times,
             )
     else:
         envelope_source = project.ll if measurement == "LL" else project.lg
@@ -1513,7 +1522,7 @@ def _render_ic_heatmaps(
         "Interpretation": (
             "Chronological SDPF qualification calculated by the Analyser; only assessed records enter the denominator."
             if assessment == "sustained"
-            else f"Each eligible Case/Run/MM record is counted once at the fixed {rank_point} ranked point. "
+else f"Each eligible Case/Run/MM record is counted once at the ranked point: {rank_point}. "
             "Percentages use eligible records in each cell; they are not simulation-run probabilities or an insulation compliance conclusion."
             if run_resolved
             else "Each eligible Case × MM representative envelope counts once if any ranked-index sample exceeds its threshold. Run and fault fields identify source ranked samples; percentages are not simulation-run probabilities or an insulation compliance conclusion."
@@ -1602,6 +1611,7 @@ def _render_ic_heatmaps(
             withstand=withstand,
             provenance_note=(
                 f"Assessment: {sustained_label if assessment == 'sustained' else ranked_label}\n"
+                f"{timing_note + chr(10) if timing_note else ''}"
                 f"{provenance_label}. {provenance_details}\n"
                 f"Run-peaks check: {project.peak_match_result.message if project.peak_match_result else 'Not checked'}"
             ),
