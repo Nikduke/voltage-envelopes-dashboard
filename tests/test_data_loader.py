@@ -1079,6 +1079,45 @@ def test_v2_sustained_zip_uses_chronological_flags_and_disagrees_with_ranked_whe
         screen_sustained_sdpf(project.sustained_sdpf, changed, *selection, "LL")
 
 
+@pytest.mark.parametrize("faults", [("AG", "ABCG"), ("ABCG", "ABCG")])
+def test_v2_conflicting_fault_types_disable_only_the_companion(faults):
+    rows = [list(row) for row in _sustained_rows("C1_F01", 1, "MM_A")]
+    rows[0][2], rows[1][2] = faults
+    project = _sustained_bundle_project(_with_sustained_companion(_valid_results_zip_files(), rows))
+    assert project.run_peaks_accepted and project.run_peaks["Fault_type"].tolist() == ["AG"]
+    assert project.sustained_sdpf is None
+    assert "conflicting fault types for Case C1_F01, Run 1: AG, ABCG" in project.sustained_sdpf_message
+
+
+def test_v2_absent_fault_labels_are_not_inferred_from_ranked_peaks():
+    rows = [list(row) for row in _sustained_rows("C1_F01", 1, "MM_A")]
+    for row in rows:
+        row[2] = ""
+    project = _sustained_bundle_project(_with_sustained_companion(_valid_results_zip_files(), rows))
+    assert project.sustained_sdpf["Fault_type"].isna().all()
+
+
+@pytest.mark.parametrize("field", ["SDPF_kV_peak", "Safety_kV_peak"])
+def test_sustained_limits_recheck_changed_values_within_mm_and_show_difference(field):
+    from ic_heatmaps import screen_sustained_sdpf
+
+    rows = _sustained_rows("C1_F01", 1, "MM_A")
+    project = _sustained_bundle_project(_with_sustained_companion(_valid_results_zip_files(), rows))
+    first = project.sustained_sdpf
+    frame = pd.concat([first, first.assign(Run=2)], ignore_index=True)
+    selected = (project.mm_blocks, ["C1_F01"], ["MM_A"])
+    initial = frame.loc[3, field]
+    frame.loc[3, field] = initial + 1e-9
+    assert len(screen_sustained_sdpf(frame, *selected, "LL").eligible) == 2
+    changed = initial - 1e-6
+    assert f"{changed:g}" == f"{initial:g}"
+    frame.loc[3, field] = changed
+    with pytest.raises(ValueError, match="Effective limit mismatch: MM_A") as error:
+        screen_sustained_sdpf(frame, *selected, "LL")
+    assert f"{changed:.12g}" in str(error.value) and f"{initial:.12g}" in str(error.value)
+    assert len(screen_sustained_sdpf(frame, *selected, "LG").eligible) == 2
+
+
 @pytest.mark.parametrize("problem", ["duplicate", "digest", "missing_measurement", "bad_csv"])
 def test_v2_optional_companion_failure_does_not_reject_verified_core(problem):
     files = _valid_results_zip_files()

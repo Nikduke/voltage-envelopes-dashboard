@@ -1530,6 +1530,39 @@ def test_validation_tables_have_accessible_descriptions():
     assert all(alt.strip() for alt in table_alts)
 
 
+def test_replacing_conflicting_companion_restores_sustained_assessment_without_stale_data():
+    from test_data_loader import (
+        _minimal_mm_workbook, _results_zip, _sustained_rows, _valid_results_zip_files, _with_sustained_companion,
+    )
+
+    def upload(ll_fault):
+        rows = [list(row) for row in _sustained_rows("C1_F01", 1, "MM_A")]
+        rows[1][2] = ll_fault
+        archive = _results_zip(_with_sustained_companion(_valid_results_zip_files(), rows))
+        return [
+            ("results.zip", archive, "application/zip"),
+            ("Input_Data_PSCAD_Python_v11.xlsx", _minimal_mm_workbook(),
+             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ]
+
+    at = _run_app_with_uploads(upload("ABCG"), timeout=30)
+    at.session_state["primary_tabs"] = "IC Heatmaps"
+    at.run(timeout=30)
+    assert not at.exception
+    assert any("conflicting fault types for Case C1_F01, Run 1" in warning.value for warning in at.warning)
+    assert not any(item.label == "Assessment" for item in at.get("segmented_control"))
+    assert "Actual limit: 1/1" in _app_heatmap_tooltips(at)[0][0]
+
+    uploader = at.file_uploader(key="project_files").clear()
+    for name, content, mime in upload("AG"):
+        uploader.upload(name, content, mime)
+    at.run(timeout=30)
+    assert not at.exception
+    assert not any("conflicting fault types" in warning.value for warning in at.warning)
+    assert at.session_state["ic_heatmap_assessment"] == "Sustained SDPF (Analyser)"
+    assert "Actual limit: 0/1" in _app_heatmap_tooltips(at)[0][0]
+
+
 def test_sustained_heatmap_switches_without_counting_unassessed_or_requalifying_peaks():
     from test_data_loader import _with_sustained_companion
 

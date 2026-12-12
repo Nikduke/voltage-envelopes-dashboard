@@ -40,6 +40,17 @@ def validate_sustained_sdpf(frame: pd.DataFrame, run_peaks: pd.DataFrame) -> pd.
     if not coverage.eq(2).all() or not ranked.isin(coverage.index).all():
         raise ValueError("expected one LG and LL record for every ranked Case/Run/MM key")
 
+    # Both products use the same Statistic lookup per Case/Run, not per MM or measurement.
+    result["Fault_type"] = result["Fault_type"].fillna("").replace("", pd.NA)
+    fields = ["Case", "Run", "Fault_type"]
+    labels = pd.concat([run_peaks[fields], result[fields]], ignore_index=True).dropna(subset=["Fault_type"])
+    labels = labels[labels["Fault_type"].ne("")].drop_duplicates()
+    conflicts = labels[labels.duplicated(["Case", "Run"], keep=False)]
+    if not conflicts.empty:
+        case, run = conflicts.iloc[0][["Case", "Run"]]
+        values = conflicts.loc[conflicts["Case"].eq(case) & conflicts["Run"].eq(run), "Fault_type"]
+        raise ValueError(f"conflicting fault types for Case {case}, Run {run}: {', '.join(values)}")
+
     numeric = [*LIMITS, *SETTINGS, *EVENT]
     for col in numeric:
         values = pd.to_numeric(result[col], errors="coerce").astype(float)
@@ -64,5 +75,4 @@ def validate_sustained_sdpf(frame: pd.DataFrame, run_peaks: pd.DataFrame) -> pd.
     if (details["Episode_duration_s"].add(1e-9).lt(details[SETTINGS[0]].div(1000)).any()
             or details["Episode_peak_kV"].add(1e-9).lt(reference).any()):
         raise ValueError("governing episode does not support the recorded qualification")
-    result["Fault_type"] = result["Fault_type"].fillna("").replace("", pd.NA)
     return result

@@ -491,6 +491,8 @@ def screen_sustained_sdpf(
     eligible, excluded = [], []
     mismatches = {}
     faults = _ordered_unique(frame["Fault_type"].map(_fault_label))
+    # Local to this measurement and selection. Recheck any changed pair, even for the same MM.
+    verified_limits: dict[str, tuple[float, float]] = {}
     for row in frame.to_dict("records"):
         mm = str(row["MM_ID"])
         fault = _fault_label(row["Fault_type"])
@@ -506,12 +508,14 @@ def screen_sustained_sdpf(
                 "Exclusion reason": "Not assessed by the Analyser",
             })
             continue
-        expected = (limit["Withstand_kV_peak"], limit["Safety_threshold_kV_peak"]) if not _limit_issue(limit) else None
         exported = (row["SDPF_kV_peak"], row["Safety_kV_peak"])
-        if expected is None or not np.allclose(expected, exported, rtol=1e-9, atol=1e-9):
-            workbook = "workbook limit unavailable" if expected is None else f"workbook {expected[0]:g}/{expected[1]:g}"
-            mismatches[mm] = f"{mm} ({measurement}: Analyser {exported[0]:g}/{exported[1]:g}; {workbook}, kV peak)"
-            continue
+        if verified_limits.get(mm) != exported:
+            expected = (limit["Withstand_kV_peak"], limit["Safety_threshold_kV_peak"]) if not _limit_issue(limit) else None
+            if expected is None or not np.allclose(expected, exported, rtol=1e-9, atol=1e-9):
+                workbook = "workbook limit unavailable" if expected is None else f"workbook {expected[0]:.12g}/{expected[1]:.12g}"
+                mismatches[mm] = f"{mm} ({measurement}: Analyser {exported[0]:.12g}/{exported[1]:.12g}; {workbook}, kV peak)"
+                continue
+            verified_limits[mm] = exported
         actual = row["Status"] == "actual"
         safety = actual or row["Status"] == "margin"
         voltage = row["Episode_peak_kV"]

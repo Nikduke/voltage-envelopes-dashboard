@@ -1,5 +1,11 @@
 # Changelog and deferred work
 
+## 2026-12-12 - sustained assessment consistency checks
+
+- If the same Case/Run has conflicting fault labels, show the conflict and retain the verified ranked results without the inconsistent sustained data.
+- Show effective limit differences to 12 significant figures. Reuse repeated successful comparisons within one measurement and MM only. Numerical tolerances and Analyser statuses are unchanged.
+- Cover conflicting and missing labels, threshold changes and same-name upload replacement in the loader and Streamlit tests.
+
 ## 2026-12-10 - compact IC Heatmap assessment controls
 
 - Place Assessment beside Withstand and Measurement, and default to Sustained SDPF when both methods are available. Preserve an explicit ranked choice while available, and keep ranked-only inputs and SIWL unchanged.
